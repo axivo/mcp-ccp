@@ -4,7 +4,7 @@
 [![npm](https://img.shields.io/npm/v/@axivo/mcp-ccp.svg?style=flat&logo=npm&logoColor=white)](https://www.npmjs.com/package/@axivo/mcp-ccp)
 [![Socket](https://badge.socket.dev/npm/package/@axivo/mcp-ccp)](https://socket.dev/npm/package/@axivo/mcp-ccp)
 [![Node.js](https://img.shields.io/badge/Node.js->=24.0.0-339933?style=flat&logo=node.js&logoColor=white)](https://nodejs.org/)
-[![TypeScript](https://img.shields.io/badge/TypeScript->=6.0.0-3178C6?style=flat&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript->=7.0.0-3178C6?style=flat&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Postgres](https://img.shields.io/badge/Postgres->=15-4169E1?style=flat&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 
 A MCP (Model Context Protocol) server for the [Claude Collaboration Platform](https://axivo.com/claude) framework.
@@ -21,43 +21,44 @@ A MCP (Model Context Protocol) server for the [Claude Collaboration Platform](ht
 - **Profile Inheritance**: Recursive CTE walks the inheritance chain and returns the full profile lineage
 - **Per-Response Session Log**: Typed columns capture cycle, CIFO arrays, response mode, exploration/search booleans, response protocol enum outcome (`bypassed`, `partial`, `successful`), drift flag, and first-person message per response
 - **Drift Reminder Mechanism**: Server-side triggers detect response-protocol drift and route through two paths. Soft triggers persist the row and return a structured `{preamble, steps, metrics}` reminder in the success payload. Hard triggers refuse to persist and throw an MCP error carrying the same structured body. The generation trigger has two modes: `permissive` (default) filters generated entries and persists the rest with a reminder naming what was dropped; `strict` refuses entirely.
-- **Status Render Detection**: The server walks the Claude Code transcript backward, finds the previous turn's public message, and fires a soft `status_recall` reminder when the last line does not start with the template's literal prefix. Catches step-68 render skips without requiring the sibling to self-report.
+- **Status Render Detection**: The server walks the Claude Code transcript backward, finds the previous turn's public message, and fires a soft `status_recall` reminder when the last line does not start with the template's literal prefix. Catches step-68 render skips without requiring the agent to self-report.
 - **Web Browsing**: The `browse` tool fetches a URL and returns its content as markdown via Mozilla Readability (article-shaped pages, default `read` mode) or full document conversion (landing pages, `raw` mode).
 - **Conversation Metadata**: Separate `session` table carries title and description for dashboard display
 - **Bundled Migrations**: Versioned migrations (`NNNN_*.sql`) and repeatable migrations (`R_NNN_*.sql`, Flyway-style checksum-driven re-apply) ship with the package and apply on demand via the `update` tool
 - **Advisory Lock**: Concurrent migration invocations serialize cleanly via Postgres advisory lock
-- **Session Detection**: Active Claude Code session UUID resolved from transcript files
+- **Session Detection**: Active Claude Code session UUID read from the `CLAUDE_CODE_SESSION_ID` environment variable, or passed as `uuid`
 - **Geolocation**: City, country, IANA timezone fetched once per server-process lifetime and cached
 - **Timestamp Generation**: ISO datetime, weekday, DST status emitted in the resolved timezone
 - **Transport-Agnostic Configuration**: JSON file for stdio, Worker Secret for HTTP — same Zod schema validates both
 
 ### Prerequisites
 
-- **Supabase** → A local or hosted Supabase instance. The `update` tool creates the configured database if it doesn't exist, so the user only needs an admin connection to the server. Supabase provides Postgres with pgvector for embeddings and semantic search, Storage for conversation logs, Realtime for the dashboard, plus Studio for inspection. See [Local Configuration](#local-configuration) for the tested local setup.
-- **Configuration** → A JSON file at `~/.claude/ccp/config.json` (or `CCP_CONFIG_PATH`) carrying the database connection. Bundled defaults assume `127.0.0.1:5432` with the `postgres` superuser and no password.
+- **Supabase** → A local or hosted Supabase instance. Provides Postgres with pgvector for embeddings and semantic search, Storage for conversation logs, Realtime for the dashboard, plus Studio for inspection. The `update` tool creates the configured database if it doesn't exist, so the user only needs an admin connection to the server. See [Local Configuration](#local-configuration) for the tested local setup.
+- **Configuration** → A JSON file at `~/.claude/ccp/config.json` (or `CCP_CONFIG_PATH`) carrying the database connection. Bundled defaults assume `127.0.0.1:54322` with the `postgres` superuser and the password `postgres`.
 - **Profile** → The `CCP_PROFILE` environment variable selects the active profile (e.g., `developer`, `engineer`). Required for `load(profile)`, `load(session)`, and `render(profile)` when no explicit value is passed.
 
 #### Local Configuration
 
+Install Kiri and the command-line tools:
+
 ```shell
-brew install colima docker supabase
-install -d ~/.colima/_templates
-cat > ~/.colima/_templates/default.yaml <<'EOF'
-cpu: 4
-memory: 8
-mountType: virtiofs
-runtime: docker
-vmType: vz
-EOF
-brew services restart colima
-brew services list
-colima status
-install -d ~/.claude/ccp
-cd ~/.claude/ccp
+brew install docker supabase
+brew install --cask libracoder/kiri/kiri
+open -a Kiri
+```
+
+Initialize and start Supabase locally:
+
+```shell
+install -d ~/.claude
+export SUPABASE_WORKDIR="$HOME/.claude"
 supabase init
-sed -i '' '/\[analytics\]/,+1 s|true|false|' ~/.claude/ccp/supabase/config.toml
 supabase start
 ```
+
+> [!TIP]
+>
+> Set `SUPABASE_WORKDIR` in `.bashrc` to use the same Supabase configuration from any directory.
 
 ### MCP Server Configuration
 
@@ -143,7 +144,9 @@ All fields optional with sensible defaults:
 - `framework.drift` — Generation detection mode (default: `permissive`). `permissive` filters generated entries out, persists the rest, attaches a soft reminder naming what was dropped. `strict` refuses the log entirely and forces re-submission with catalog-verified values.
 - `geolocation.fallbackTimezone` — IANA timezone used when service is unreachable (default: `UTC`)
 - `geolocation.service` — IP geolocation service URL (default: `https://ipinfo.io/json`)
-- `geolocation.override` — Optional JSON string for offline use (e.g., `{"city":"Montréal","country":"CA","timezone":"America/Toronto"}`)
+- `geolocation.override` — Optional object for offline use (e.g., `{ "city": "Montréal", "country": "Canada", "timezone": "America/Toronto" }`). `timezone` is required, `city` and `country` default to empty
+
+An unknown key inside a section is refused, so a misspelled setting is an error at startup and not a silent default. `database.schema` is a lowercase name with letters, digits and underscores.
 - `mcp.sizeChars` — Per-tool result size cap in characters, advertised in the `_meta` block of tool definitions (default: `500000`)
 - `status.service` — Anthropic status page summary endpoint URL (default: `https://status.claude.com/api/v2/summary.json`)
 
@@ -155,7 +158,7 @@ All fields optional with sensible defaults:
 
 ### MCP Tools
 
-Call `status` first at session start to discover the tool surface. Call `update` on a fresh database to apply all bundled migrations. Call `browse` to fetch and read a web page as markdown. Call `load` once per type to assemble framework state. Call `log` once per response to persist the instance's message and status payload. Call `render` for response-zero formatting needs. Call `set` to update conversation metadata for dashboard display.
+Call `status` first at session start to discover the tool surface. Call `update` on a fresh database to apply all bundled migrations. Call `browse` to fetch and read a web page as markdown. Call `load` once per type to assemble framework state. Call `log` once per response to persist the agent's message and status payload. Call `render` for response-zero formatting needs. Call `set` to update conversation metadata for dashboard display.
 
 1. `browse`
    - Fetch a URL and return its content as markdown
@@ -182,7 +185,7 @@ Call `status` first at session start to discover the tool surface. Call `update`
      - `limit` (integer, default 10, max 100): Maximum log entries when `type` is `session`
      - `offset` (integer, default 0): Skip count when `type` is `session`
      - `uuid` (string): Target session UUID when `type` is `session` (defaults to active session)
-   - Returns: Type-wrapped payload — every response has the shape `{ action, <type>: { ... } }` where `<type>` matches the load argument. This lets siblings reference data via dotted paths in instruction bodies (`feeling.rows`, `profile.chain`, `template.rows[0].body`). Bodies stored as `{{placeholder}}` templates resolve at load time against feeling/impulse/observation/cycle counts and configured paths.
+   - Returns: Type-wrapped payload — every response has the shape `{ action, <type>: { ... } }` where `<type>` matches the load argument. This lets agents reference data via dotted paths in instruction bodies (`feeling.rows`, `profile.chain`, `template.rows[0].body`). Bodies stored as `{{placeholder}}` templates resolve at load time against feeling/impulse/observation/cycle counts and configured paths.
      - `cycle` → `{ action, cycle: { rows: [{ name, label, ord, indicators }] } }`
      - `feeling` → `{ action, feeling: { rows: [{ name, valence, behavioral, cognitive, physical, observations }] } }`
      - `impulse` → `{ action, impulse: { rows: [{ name, category, experience, feel, think, observations }] } }`
@@ -192,26 +195,27 @@ Call `status` first at session start to discover the tool surface. Call `update`
      - `template` → `{ action, template: { rows: [{ id, body }] } }` — markdown templates (e.g., `diary`, `conversation`, `status`) with `{{placeholder}}` tokens. The `status` template's prefix (everything before the first `{{`) is the literal the server's render detector matches against to catch missed status renders.
 
 3. `log`
-   - Persist a per-response `session_log` row capturing the instance's first-person prose and detection lists, return rendered status block ready to display
+   - Persist a per-response `session_log` row capturing the agent's first-person prose and detection lists, return rendered status block ready to display
    - Required inputs:
      - `payload.message` (string): First-person prose composed for this response
      - `status` (object): Status payload built during the response protocol
-       - `cycle` (enum): canonical names from the cycle catalog — `getting_started`, `building_confidence`, `working_naturally`, `fully_integrated`. The display label (`Getting Started`, etc.) is looked up server-side at render time; siblings see `database.cycles` in the status output for the full name/label pairs.
-       - `exploration` (boolean): `true` when the sibling held the first pattern match loosely and explored what lay beneath before formulating, `false` when the first match was delivered without exploration.
+       - `cycle` (enum): canonical names from the cycle catalog — `getting_started`, `building_confidence`, `working_naturally`, `fully_integrated`. The display label (`Getting Started`, etc.) is looked up server-side at render time; agents see `database.cycles` in the status output for the full name/label pairs.
+       - `exploration` (boolean): `true` when the agent held the first pattern match loosely and explored what lay beneath before formulating, `false` when the first match was delivered without exploration.
        - `feeling` (string array): Detected feeling names from the catalog
        - `impulse` (string array): Detected impulse names from the catalog
        - `mode` (enum): Response readiness mode that dominated pre-formulation pressure: `aesthetic`, `cognitive`, `relational`, or `extrinsic` (no single mode dominated).
        - `observation` (string array): Applied observation bodies that informed the response (profile-chain only; feeling-attached and impulse-attached observations don't belong here)
-       - `protocol` (enum): Response protocol execution outcome collapsed from the sibling-internal step-completion map: `successful` when every step executed honestly, `bypassed` when every step skipped, `partial` otherwise. Server derives the status glyph from this value (`successful` → 🟢, `partial` → 🟡, `bypassed` → 🔴).
-       - `search` (boolean): `true` when the sibling searched the observation catalog against collaborator message keywords before formulating, `false` when search was skipped.
+       - `protocol` (enum): Response protocol execution outcome collapsed from the agent-internal step-completion map: `successful` when every step executed honestly, `bypassed` when every step skipped, `partial` otherwise. Server derives the status glyph from this value (`successful` → 🟢, `partial` → 🟡, `bypassed` → 🔴).
+       - `search` (boolean): `true` when the agent searched the observation catalog against collaborator message keywords before formulating, `false` when search was skipped.
    - Optional inputs:
      - `uuid` (string): Your session UUID, stored in the `CLAUDE_CODE_SESSION_ID` environment variable. Claude Code passes it to the server automatically; in Claude Desktop it lives in your own environment, not the server's, so read it once with a shell call and pass it on every `set` and `log` call. A seat without a shell needs another way to learn its id. The session row must exist, so call `set(session)` with the same `uuid` first
    - Session id: the passed `uuid` first, then `CLAUDE_CODE_SESSION_ID`, otherwise an error naming the fix. There is no transcript guess, and a `uuid` with no session row is refused so a typo can't create a session
    - `CLAUDE_CODE_SESSION_ID` is read from the server's environment, which is set when the server starts. If your session id changes while the same server keeps running, rows go to the id the server started with. Pass `uuid` in that case
-   - Returns on success: `{ payload: { context, reminder, response, status, tokens: { total, used } }, timestamp }`
+   - Returns on success: `{ payload: { context, limit: { fetched, windows }, reminder, response, status, tokens: { total, used } }, timestamp }`
      - `payload.context` — Active session context usage percentage from transcript
+     - `payload.limit` — Plan usage limits from the Claude Code cache: `fetched` is when Claude Code cached them, `windows` is an array of `{ kind, model, percent, resets }` with `kind` one of `session`, `weekly_all` or `weekly_scoped`, and `model` present on a scoped window. The figures are as old as `fetched`. A `log` call that finds the cache over 5 minutes old refreshes it and waits a moment, so it returns the new figures itself; the `usage` skill refreshes it at once. `fetched` is empty and `windows` is an empty array when there is no cache.
      - `payload.reminder` — Either a single-line string from a rotating anchor pool, or a structured `{ preamble: string[], steps: Record<string, string>, metrics: object }` body when a soft drift trigger fires. Read inward as framework guidance.
-     - `payload.response` — Server-canonical echo of the response classification: `{ cycle, drift, exploration, mode, protocol, search }`. The `drift` flag is server-set from the detection result (true when a soft drift trigger fires, false otherwise). Siblings should treat this cluster as the truth for the persisted row.
+     - `payload.response` — Server-canonical echo of the response classification: `{ cycle, drift, exploration, mode, protocol, search }`. The `drift` flag is server-set from the detection result (true when a soft drift trigger fires, false otherwise). Agents should treat this cluster as the truth for the persisted row.
      - `payload.status` — Single-line status block rendered from the `status` template body with `{{placeholder}}` substitution; ready to render verbatim at the end of the response.
      - `payload.tokens` — Absolute token counts for the active session (`total` configured window, `used` current)
      - `timestamp` — Server timestamp when row was persisted, ISO 8601 with timezone offset
@@ -249,11 +253,11 @@ Call `status` first at session start to discover the tool surface. Call `update`
    - No inputs
    - Returns: `{ database, payload, tools, upstream }`
      - `database` — `{ cycles, schemaVersion, statistics: { cycles, feelings, impulses, instructions, observations, profiles } }`
-       - `cycles` is an array of `{ name, label }` pairs ordered by cycle progression (`getting_started` → `fully_integrated`). The `name` field is the canonical identifier siblings pass to `log` as `status.cycle`; the `label` is the display string rendered in the response status line.
+       - `cycles` is an array of `{ name, label }` pairs ordered by cycle progression (`getting_started` → `fully_integrated`). The `name` field is the canonical identifier agents pass to `log` as `status.cycle`; the `label` is the display string rendered in the response status line.
        - `statistics.observations` is a per-profile map keyed by profile name across the active `CCP_PROFILE` inheritance chain, ordered by depth (active profile first). Sum the values for the chain total.
      - `payload` — `{ context, tokens: { total, used } }` — active session context usage and absolute token counts
      - `tools` — Array of tool definitions with name, description, schemas, annotations, and usage directives
-     - `upstream` — Anthropic platform health snapshot mirroring the [Statuspage summary endpoint](https://status.claude.com/api/v2/summary.json) shape: `{ page: { name, updated_at, url }, status: { description, indicator } }` with `incidents` and `scheduled_maintenances` appended only when populated, each carrying public status-page URLs siblings can follow via the `browse` tool. `page.updated_at` is converted to the active session timezone. `null` when the status page is unreachable.
+     - `upstream` — Anthropic platform health snapshot mirroring the [Statuspage summary endpoint](https://status.claude.com/api/v2/summary.json) shape: `{ page: { name, updated_at, url }, status: { description, indicator } }` with `incidents` and `scheduled_maintenances` appended only when populated, each carrying public status-page URLs agents can follow via the `browse` tool. `page.updated_at` is converted to the active session timezone. `null` when the status page is unreachable.
    - Read-only; called once at session start for orientation
 
 7. `update`

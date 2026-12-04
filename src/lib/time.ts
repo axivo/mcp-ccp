@@ -10,7 +10,7 @@
  * Time conversion helpers
  *
  * Converts UTC timestamps stored in the database to local-with-offset
- * strings anchored to the active instance's timezone. Renders human-readable
+ * strings anchored to the active agent's timezone. Renders human-readable
  * display prose for dashboard surfaces. Reports DST status for the active
  * timezone. Stateless static methods, no instance required.
  *
@@ -35,7 +35,9 @@ export class Time {
     const parseOffset = (date: Date): number => {
       const tz = formatter.formatToParts(date).find(p => p.type === 'timeZoneName')?.value ?? 'GMT';
       const match = tz.match(/GMT([+-])(\d{1,2})(?::(\d{2}))?/);
-      if (!match) return 0;
+      if (!match) {
+        return 0;
+      }
       const sign = match[1] === '+' ? 1 : -1;
       const hours = parseInt(match[2], 10);
       const minutes = match[3] ? parseInt(match[3], 10) : 0;
@@ -43,13 +45,15 @@ export class Time {
     };
     const jan = parseOffset(new Date(now.getFullYear(), 0, 1));
     const jul = parseOffset(new Date(now.getFullYear(), 6, 1));
-    if (jan === jul) return false;
+    if (jan === jul) {
+      return false;
+    }
     const current = parseOffset(now);
     return current === Math.max(jan, jul);
   }
 
   /**
-   * Renders a UTC timestamp as human-readable prose in the active instance's timezone
+   * Renders a UTC timestamp as human-readable prose in the active agent's timezone
    *
    * Used for session metadata that appears in dashboard UIs and default
    * descriptions, e.g. "Saturday, May 9, 2026, 8:31 PM EDT".
@@ -60,9 +64,13 @@ export class Time {
    * @returns {string | null} Human-readable display string, or null when input is null
    */
   static toDisplay(utc: Date | string | null | undefined, timezone: string): string | null {
-    if (utc === null || utc === undefined) return null;
+    if (utc === null || utc === undefined) {
+      return null;
+    }
     const date = typeof utc === 'string' ? new Date(utc) : utc;
-    if (Number.isNaN(date.getTime())) return null;
+    if (Number.isNaN(date.getTime())) {
+      return null;
+    }
     const formatter = new Intl.DateTimeFormat('en-US', {
       timeZone: timezone,
       weekday: 'long',
@@ -80,12 +88,12 @@ export class Time {
   }
 
   /**
-   * Converts a UTC timestamp to ISO 8601 with the active instance's timezone offset
+   * Converts a UTC timestamp to ISO 8601 with the active agent's timezone offset
    *
    * Database columns are stored as UTC (`timestamptz`). Wire format is always
-   * local-with-offset for the active instance's timezone, so consumers see
+   * local-with-offset for the active agent's timezone, so consumers see
    * times anchored to where the active conversation happens. UTC remains
-   * implicit through the offset suffix (`-04:00`, `+09:00`).
+   * implicit through the offset suffix (`-04:00`, `+09:00`, `+05:30`).
    *
    * @static
    * @param {Date | string | null | undefined} utc - UTC timestamp (Date object, ISO string, or null)
@@ -93,9 +101,13 @@ export class Time {
    * @returns {string | null} ISO 8601 string with timezone offset, or null when input is null
    */
   static toLocal(utc: Date | string | null | undefined, timezone: string): string | null {
-    if (utc === null || utc === undefined) return null;
+    if (utc === null || utc === undefined) {
+      return null;
+    }
     const date = typeof utc === 'string' ? new Date(utc) : utc;
-    if (Number.isNaN(date.getTime())) return null;
+    if (Number.isNaN(date.getTime())) {
+      return null;
+    }
     const formatter = new Intl.DateTimeFormat('en-CA', {
       timeZone: timezone,
       year: 'numeric',
@@ -104,19 +116,12 @@ export class Time {
       hour: '2-digit',
       minute: '2-digit',
       second: '2-digit',
-      hour12: false,
-      timeZoneName: 'shortOffset'
+      hourCycle: 'h23',
+      timeZoneName: 'longOffset'
     });
     const parts = formatter.formatToParts(date);
     const get = (type: string): string => parts.find(p => p.type === type)?.value ?? '';
-    const tz = get('timeZoneName');
-    const offset = tz.startsWith('GMT') ? tz.slice(3) || '+00:00' : '+00:00';
-    const shortMatch = offset.match(/^([+-])(\d{1,2})$/);
-    const normalizedOffset = /^[+-]\d{2}:\d{2}$/.test(offset)
-      ? offset
-      : shortMatch ? `${shortMatch[1]}${shortMatch[2].padStart(2, '0')}:00` : '+00:00';
-    return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}:${get('second')}${normalizedOffset}`;
+    const offset = get('timeZoneName').replace('GMT', '') || '+00:00';
+    return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}:${get('second')}${offset}`;
   }
 }
-
-export default Time;

@@ -39,7 +39,7 @@ export interface DatabaseConfig {
  *
  * - `permissive` (default) - soft drift, generated entries filtered out
  *   before persistence, reminder names what was dropped
- * - `strict` - hard drift, log not persisted, sibling re-calls with
+ * - `strict` - hard drift, log not persisted, agent re-calls with
  *   catalog-verified values
  */
 export interface FrameworkConfig {
@@ -51,7 +51,7 @@ export interface FrameworkConfig {
  */
 export interface GeolocationConfig {
   fallbackTimezone: string;
-  override?: string;
+  override?: { city: string; country: string; timezone: string };
   service: string;
 }
 
@@ -86,26 +86,30 @@ export interface StatusConfig {
  */
 export class Config {
   private settings: CcpConfig;
-  private static readonly DatabaseSchema = z.object({
-    host: z.string().default('127.0.0.1'),
+  private static readonly DatabaseSchema = z.strictObject({
+    host: z.string().min(1).default('127.0.0.1'),
     port: z.number().int().positive().default(54322),
-    name: z.string().default('postgres'),
-    user: z.string().default('postgres'),
+    name: z.string().min(1).default('postgres'),
+    user: z.string().min(1).default('postgres'),
     password: z.string().default('postgres'),
-    schema: z.string().default('public')
+    schema: z.string().regex(/^[a-z_][a-z0-9_]*$/, 'a lowercase name with letters, digits and underscores').default('public')
   });
-  private static readonly FrameworkSchema = z.object({
+  private static readonly FrameworkSchema = z.strictObject({
     drift: z.enum(['permissive', 'strict']).default('permissive')
   });
-  private static readonly GeolocationSchema = z.object({
+  private static readonly GeolocationSchema = z.strictObject({
     service: z.url().default('https://ipinfo.io/json'),
-    override: z.string().optional(),
+    override: z.strictObject({
+      city: z.string().default(''),
+      country: z.string().default(''),
+      timezone: z.string().min(1)
+    }).optional(),
     fallbackTimezone: z.string().default('UTC')
   });
-  private static readonly McpSchema = z.object({
+  private static readonly McpSchema = z.strictObject({
     sizeChars: z.number().int().positive().default(500000)
   });
-  private static readonly StatusSchema = z.object({
+  private static readonly StatusSchema = z.strictObject({
     service: z.url().default('https://status.claude.ai/api/v2/summary.json')
   });
   private static readonly ConfigSchema = z.object({
@@ -220,5 +224,3 @@ export class Config {
     return this.settings.status;
   }
 }
-
-export default Config;

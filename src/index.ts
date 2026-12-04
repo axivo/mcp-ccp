@@ -6,15 +6,12 @@
  * env var or `~/.claude/ccp/config.json`), validates it, and starts the MCP
  * server over stdio transport.
  *
- * The HTTP/Worker entry point lives separately and loads configuration from
- * a Worker Secret instead of a file.
- *
  * @module index
  * @author AXIVO
  * @license BSD-3-Clause
  */
 
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -24,18 +21,24 @@ import { Mcp } from './server/mcp.js';
 /**
  * Resolves the configuration file path for stdio transport
  *
- * @returns {string | null} Path to config file, or null when no path resolves
+ * A path given by `CCP_CONFIG_PATH` may start with `~/`, which no shell
+ * expands in the `env` block of an MCP configuration. A given path that does
+ * not exist is an error, so a wrong path never falls back to the defaults.
+ *
+ * @returns {string | null} Path to config file, or null when no path is given and the default file does not exist
+ * @throws {Error} When `CCP_CONFIG_PATH` names a file that does not exist
  */
 function resolveConfigPath(): string | null {
-  const envPath = process.env.CCP_CONFIG_PATH;
-  if (envPath) {
-    return envPath;
+  const given = process.env.CCP_CONFIG_PATH?.trim();
+  if (given) {
+    const path = given.startsWith('~/') ? join(homedir(), given.slice(2)) : given;
+    if (!existsSync(path)) {
+      throw new Error(`Settings file '${path}' of CCP_CONFIG_PATH does not exist`);
+    }
+    return path;
   }
   const defaultPath = join(homedir(), '.claude', 'ccp', 'config.json');
-  if (existsSync(defaultPath)) {
-    return defaultPath;
-  }
-  return null;
+  return existsSync(defaultPath) ? defaultPath : null;
 }
 
 /**
@@ -48,10 +51,7 @@ function resolveConfigPath(): string | null {
  */
 function loadConfigFromFile(): unknown {
   const path = resolveConfigPath();
-  if (!path || !existsSync(path)) {
-    return {};
-  }
-  return JSON.parse(readFileSync(path, 'utf-8'));
+  return path ? JSON.parse(readFileSync(path, 'utf-8')) : {};
 }
 
 /**
@@ -82,31 +82,23 @@ function applyDbOptionsEnv(): void {
  */
 async function main(): Promise<void> {
   applyDbOptionsEnv();
-  process.on('uncaughtException', (error) => {
-    console.error('Uncaught exception:', error.message);
-    if (error.message.includes('EPIPE') || (error as any).code === 'EPIPE') {
-      console.error('EPIPE error caught - continuing operation');
-      return;
+  process.on('uncaughtException', (error: NodeJS.ErrnoException) => {
+    if (error.message.includes('EPIPE') || error.code === 'EPIPE') {
+      process.exit(0);
     }
     console.error('Fatal error:', error);
     process.exit(1);
   });
   process.on('unhandledRejection', (reason, promise) => {
-    console.error('Unhandled rejection at:', promise, 'reason:', reason);
-    if (reason && typeof reason === 'object' &&
-      ((reason as any).code === 'EPIPE' || (reason as Error).message?.includes('EPIPE'))) {
-      console.error('EPIPE rejection caught - continuing operation');
-      return;
+    if (reason instanceof Error && ((reason as NodeJS.ErrnoException).code === 'EPIPE' || reason.message.includes('EPIPE'))) {
+      process.exit(0);
     }
+    console.error('Unhandled rejection at:', promise, 'reason:', reason);
   });
   const config = Config.validate(loadConfigFromFile());
-  const mcpServer = new Mcp(config);
-  const transport = new StdioServerTransport();
-  try {
-    await mcpServer.connect(transport);
-  } catch (error) {
-    console.error('Failed to connect MCP transport:', error);
-  }
+  const mcp = new Mcp(config);
+  await mcp.loadSkills();
+  serveStdio(() => mcp.createServer());
 }
 
 main().catch((error) => {

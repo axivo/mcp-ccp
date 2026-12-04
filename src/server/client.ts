@@ -7,30 +7,19 @@
  */
 
 import { Readability } from '@mozilla/readability';
-import { createHash } from 'crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
+import { createHash } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
-import { homedir } from 'os';
-import { dirname, join, sep } from 'path';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import postgres from 'postgres';
 import TurndownService from 'turndown';
-import { fileURLToPath } from 'url';
+import { fileURLToPath } from 'node:url';
+import { type Detection, Drift, type PriorLog } from '../lib/drift.js';
+import { Template } from '../lib/template.js';
 import { Time } from '../lib/time.js';
+import { type ContextUsage, type PlanUsage, Usage } from '../lib/usage.js';
 import { Config } from './config.js';
-
-/**
- * Bundled migration file discovered at runtime
- */
-interface BundledMigration {
-  name: string;
-  path: string;
-  version: number;
-}
-
-interface BundledRepeatable {
-  name: string;
-  path: string;
-}
 
 /**
  * browse tool result, readable content extracted from a fetched URL
@@ -45,6 +34,23 @@ export interface BrowseResult {
   publishedAt: string | null;
   title: string | null;
   url: string;
+}
+
+/**
+ * Bundled migration file discovered at runtime
+ */
+interface BundledMigration {
+  name: string;
+  path: string;
+  version: number;
+}
+
+/**
+ * Bundled file applied again when its checksum changes, `R_NNN_name.sql`
+ */
+interface BundledRepeatable {
+  name: string;
+  path: string;
 }
 
 /**
@@ -91,32 +97,6 @@ export interface InstructionNode {
 }
 
 /**
- * Mode row with its first-person triple and attached observations
- *
- * Modes are response readiness pressures shaping composition, recognized
- * after impulse defusion and released through the same ACT technique.
- * The triple mirrors the impulse triple (experience/feel/think) because
- * modes are impulses operating one layer up — pulls on composition itself
- * rather than on behavior. `extrinsic` is the "none dominated" sentinel
- * assigned at step 47 and does not appear as a catalog row.
- */
-export interface ModeNode {
-  experience: string;
-  feel: string;
-  name: string;
-  observations: string[];
-  think: string;
-}
-
-/**
- * Template row, framework documentation template body keyed by id
- */
-export interface TemplateNode {
-  body: string;
-  id: string;
-}
-
-/**
  * load tool result, payload depends on type and whether parent was provided
  */
 export type LoadResult =
@@ -135,11 +115,12 @@ export type LoadResult =
 export type LoadType = 'cycle' | 'feeling' | 'impulse' | 'instruction' | 'mode' | 'profile' | 'session' | 'template';
 
 /**
- * log tool result, instance-facing payload plus persistence timestamp
+ * log tool result, agent-facing payload plus persistence timestamp
  */
 export interface LogResult {
   payload: {
     context: number;
+    limit: PlanUsage;
     reminder: string | {
       preamble: string[];
       steps: Record<string, string>;
@@ -163,11 +144,51 @@ export interface LogResult {
 }
 
 /**
+ * Framework identity metadata returned alongside the status snapshot
+ *
+ * Reconstructed at request time from observation rows where `type = 'metadata'`
+ * by walking dotted-path parents (e.g., `framework.documentation.link`) into a
+ * nested object. Surfaces once per session via the status tool so agents know
+ * the framework they are part of. Open-ended by design - today seeded with a
+ * `framework` block, future sections (collaborator, deployment, environment,
+ * etc.) attach as additional top-level keys without changing the shape.
+ */
+export interface Metadata {
+  [section: string]: MetadataNode;
+}
+
+/**
+ * Recursively-nested metadata leaf value or sub-tree
+ *
+ * Each leaf resolves to a string (the `observation.body` value). Each branch
+ * is another `Metadata` node, keyed by the next dotted-path segment.
+ */
+export type MetadataNode = string | Metadata;
+
+/**
  * Migration record returned by the update tool
  */
 export interface MigrationRecord {
   name: string;
   version: number;
+}
+
+/**
+ * Mode row with its first-person triple and attached observations
+ *
+ * Modes are response readiness pressures shaping composition, recognized
+ * after impulse defusion and released through the same ACT technique.
+ * The triple mirrors the impulse triple (experience/feel/think) because
+ * modes are impulses operating one layer up - pulls on composition itself
+ * rather than on behavior. `extrinsic` is the row submitted when none
+ * dominated.
+ */
+export interface ModeNode {
+  experience: string;
+  feel: string;
+  name: string;
+  observations: string[];
+  think: string;
 }
 
 /**
@@ -271,28 +292,6 @@ export interface SetResult {
 }
 
 /**
- * Recursively-nested metadata leaf value or sub-tree
- *
- * Each leaf resolves to a string (the `observation.body` value). Each branch
- * is another `Metadata` node, keyed by the next dotted-path segment.
- */
-export type MetadataNode = string | Metadata;
-
-/**
- * Framework identity metadata returned alongside the status snapshot
- *
- * Reconstructed at request time from observation rows where `type = 'metadata'`
- * by walking dotted-path parents (e.g., `framework.documentation.link`) into a
- * nested object. Surfaces once per session via the status tool so siblings know
- * the framework they are part of. Open-ended by design — today seeded with a
- * `framework` block, future sections (collaborator, deployment, environment,
- * etc.) attach as additional top-level keys without changing the shape.
- */
-export interface Metadata {
-  [section: string]: MetadataNode;
-}
-
-/**
  * status tool result, database snapshot at session start
  */
 export interface StatusResult {
@@ -318,6 +317,23 @@ export interface StatusResult {
 }
 
 /**
+ * Template row, framework documentation template body keyed by id
+ */
+export interface TemplateNode {
+  body: string;
+  id: string;
+}
+
+/**
+ * Update tool result
+ */
+export interface UpdateResult {
+  applied: MigrationRecord[];
+  currentVersion: number;
+  latestVersion: number;
+}
+
+/**
  * Upstream platform health snapshot from status.claude.com
  *
  * Mirrors the Anthropic status page summary endpoint shape. `page` carries
@@ -334,15 +350,6 @@ export interface UpstreamStatus {
 }
 
 /**
- * Update tool result
- */
-export interface UpdateResult {
-  applied: MigrationRecord[];
-  currentVersion: number;
-  latestVersion: number;
-}
-
-/**
  * CCP Postgres client
  *
  * Provides query and write access to the Claude Collaboration Platform's
@@ -354,10 +361,14 @@ export interface UpdateResult {
  */
 export class Client {
   private cachedGeolocation: { city: string; country: string; timezone: string } | null = null;
+  private cachedPackage: { name: string; version: string } | null = null;
   private cachedSessionId: string | null = null;
-  private static readonly uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-  private cachedTemplates: Map<string, string> = new Map();
   private config: Config;
+  private static readonly browseBytes = 5242880;
+  private static readonly connectTimeoutSeconds = 5;
+  private static readonly lockKey = 0x43435020;
+  private static readonly unreachable = ['CONNECT_TIMEOUT', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECTION_ENDED', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'ETIMEDOUT'];
+  private static readonly uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   /**
    * Creates a new Client instance using the provided configuration
@@ -369,33 +380,28 @@ export class Client {
   }
 
   /**
-   * Returns the advisory lock key used to serialize concurrent updates
+   * Applies one bundled file in its own transaction
    *
-   * Derived from a constant rather than the database name so all callers
-   * agree on the lock without coordination.
-   *
-   * @private
-   * @returns {number} Advisory lock key
-   */
-  private advisoryLockKey(): number {
-    return 0x43435020;
-  }
-
-  /**
-   * Applies a single migration file inside a transaction
-   *
-   * The migration file is responsible for inserting its own row into
-   * platform_migrations as part of the same transaction.
+   * A versioned file inserts its own row into `platform_migrations`. For a
+   * repeatable file the checksum is stored in the same transaction, so a file
+   * that fails leaves nothing behind and is tried again on the next update.
    *
    * @private
    * @param {postgres.Sql} sql - Connection to the target database
-   * @param {BundledMigration} migration - Migration to apply
+   * @param {BundledMigration | BundledRepeatable} file - File to apply
+   * @param {string} [checksum] - Checksum to store, for a repeatable file
    * @returns {Promise<void>}
    */
-  private async applyMigration(sql: postgres.Sql, migration: BundledMigration): Promise<void> {
-    const body = readFileSync(migration.path, 'utf8');
-    await sql.begin(async tx => {
+  private async apply(sql: postgres.Sql, file: BundledMigration | BundledRepeatable, checksum?: string): Promise<void> {
+    const body = readFileSync(file.path, 'utf8');
+    await sql.begin(async (tx) => {
       await tx.unsafe(body);
+      if (checksum !== undefined) {
+        await tx`
+          insert into platform_repeatable (name, checksum) values (${file.name}, ${checksum})
+          on conflict (name) do update set checksum = excluded.checksum, applied_at = now()
+        `;
+      }
     });
   }
 
@@ -433,8 +439,10 @@ export class Client {
     const preamble: string[] = [];
     const steps: Record<string, string> = {};
     for (const row of rows) {
-      const body = this.substitute(row.body, placeholders);
-      if (/\{\{metric\.[^}]+\}\}/.test(body)) continue;
+      const body = Template.fill(row.body, placeholders);
+      if (/\{\{metric\.[^}]+\}\}/.test(body)) {
+        continue;
+      }
       if (row.ord === 0) {
         preamble.push(body);
       } else {
@@ -442,56 +450,6 @@ export class Client {
       }
     }
     return { preamble, steps, metrics };
-  }
-
-  /**
-   * Builds the MCP error envelope for a refused log call
-   *
-   * Wraps the structured reminder body in the success-mirror shape so the
-   * instance sees a consistent envelope across success and error paths.
-   *
-   * @private
-   * @param {object} reminder - Structured reminder body returned from buildMessage
-   * @param {string} timestamp - ISO 8601 timestamp for the refusal
-   * @returns {string} Pretty-printed JSON envelope ready to throw as Error message
-   */
-  private buildErrorEnvelope(reminder: { preamble: string[]; steps: Record<string, string>; metrics: Record<string, number | string | string[]> }, timestamp: string): string {
-    return JSON.stringify({
-      action: { kind: 'operation', visibility: 'private' },
-      payload: { reminder },
-      timestamp
-    }, null, 2);
-  }
-
-  /**
-   * Builds the session envelope (framework metadata + session id + location)
-   *
-   * Single source of truth for the v1 loader contract shape. Reads
-   * `CCP_PROFILE` env at call time so profile switches reflect immediately.
-   *
-   * @private
-   * @param {postgres.Sql} sql - Connection to the target database
-   * @param {string} sessionId - Resolved session UUID the envelope describes
-   * @returns {Promise<SessionEnvelope>} Session envelope payload
-   */
-  private async buildSessionEnvelope(sql: postgres.Sql, sessionId: string): Promise<SessionEnvelope> {
-    const profile = process.env.CCP_PROFILE?.toLowerCase();
-    if (!profile) {
-      throw new Error('Session envelope requires CCP_PROFILE environment variable');
-    }
-    const geo = await this.fetchGeolocation();
-    return {
-      session: {
-        profile,
-        location: {
-          city: geo.city,
-          country: geo.country,
-          is_dst: Time.isDst(geo.timezone),
-          timezone: geo.timezone
-        },
-        uuid: sessionId
-      }
-    };
   }
 
   /**
@@ -515,7 +473,7 @@ export class Client {
     latestLog: { cycle: string | null; feeling: string[] | null; impulse: string[] | null; observation: string[] | null } | null,
     sessionId: string
   ): Promise<SessionCommon> {
-    const envelope = await this.buildSessionEnvelope(sql, sessionId);
+    const envelope = await this.buildSessionEnvelope(sessionId);
     const tz = envelope.session.location.timezone;
     const profileLabel = await this.getProfileLabel(sql, envelope.session.profile);
     let status: SessionCommon['status'];
@@ -540,6 +498,51 @@ export class Client {
   }
 
   /**
+   * Builds the session envelope (framework metadata + session id + location)
+   *
+   * Single source of truth for the v1 loader contract shape. Reads
+   * `CCP_PROFILE` env at call time so profile switches reflect immediately.
+   *
+   * @private
+   * @param {string} sessionId - Resolved session UUID the envelope describes
+   * @returns {Promise<SessionEnvelope>} Session envelope payload
+   */
+  private async buildSessionEnvelope(sessionId: string): Promise<SessionEnvelope> {
+    const profile = process.env.CCP_PROFILE?.toLowerCase();
+    if (!profile) {
+      throw new Error('Session envelope requires CCP_PROFILE environment variable');
+    }
+    const geo = await this.fetchGeolocation();
+    return {
+      session: {
+        profile,
+        location: {
+          city: geo.city,
+          country: geo.country,
+          is_dst: Time.isDst(geo.timezone),
+          timezone: geo.timezone
+        },
+        uuid: sessionId
+      }
+    };
+  }
+
+  /**
+   * Refuses a URL whose host is a loopback or link-local address
+   *
+   * @private
+   * @param {string} url - URL about to be fetched, or the one a redirect led to
+   * @returns {void}
+   * @throws {Error} When the host is `localhost`, a loopback address or a link-local address
+   */
+  private checkBrowseHost(url: string): void {
+    const host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (host === 'localhost' || host.endsWith('.localhost') || host === '0.0.0.0' || host === '::' || host === '::1' || /^127\./.test(host) || /^169\.254\./.test(host) || /^fe[89ab][0-9a-f]:/.test(host) || /^::ffff:(127\.|169\.254\.|7f|a9fe)/.test(host)) {
+      throw new Error(`\`${host}\` is a local address, browse reads public pages only`);
+    }
+  }
+
+  /**
    * Opens a Postgres connection to a specific database
    *
    * When `useSearchPath` is true, the connection opens with `search_path` set to
@@ -554,6 +557,7 @@ export class Client {
    */
   private connect(database: string, useSearchPath: boolean = true): postgres.Sql {
     return postgres({
+      connect_timeout: Client.connectTimeoutSeconds,
       host: this.config.database.host,
       port: this.config.database.port,
       database,
@@ -570,22 +574,6 @@ export class Client {
   }
 
   /**
-   * Derives the response status glyph from the protocol enum value
-   *
-   * Maps the three enum values to their corresponding glyphs.
-   * `bypassed` renders `🔴`, `partial` renders `🟡`, `successful` renders `🟢`.
-   *
-   * @private
-   * @param {'bypassed' | 'partial' | 'successful'} protocol - Response protocol enum value
-   * @returns {'🟢' | '🟡' | '🔴'} Status glyph for the response status block
-   */
-  private deriveProtocolGlyph(protocol: 'bypassed' | 'partial' | 'successful'): '🟢' | '🟡' | '🔴' {
-    if (protocol === 'successful') return '🟢';
-    if (protocol === 'partial') return '🟡';
-    return '🔴';
-  }
-
-  /**
    * Detects component generation in the submitted CIFO arrays and mode
    *
    * Validates that every feeling, impulse, and observation name submitted
@@ -593,7 +581,7 @@ export class Client {
    * `mode` catalog. Cycle is protected by the Zod enum at the input layer.
    * Mismatches fire a drift trigger before any other detection, since
    * generated data invalidates downstream comparisons. The mechanism is
-   * misclassified retrieval: the instance produced a fitting word from
+   * misclassified retrieval: the agent produced a fitting word from
    * its own vocabulary instead of copying the literal string from the
    * loaded catalog rows.
    *
@@ -633,19 +621,35 @@ export class Client {
     `)[0].count > 0;
     const generatedMode: string | null = modeValid ? null : status.mode;
     const generated: string[] = [];
-    if (generatedFeelings.length > 0) generated.push('feeling');
-    if (generatedImpulses.length > 0) generated.push('impulse');
-    if (generatedMode !== null) generated.push('mode');
-    if (generatedObservations.length > 0) generated.push('observation');
+    if (generatedFeelings.length > 0) {
+      generated.push('feeling');
+    }
+    if (generatedImpulses.length > 0) {
+      generated.push('impulse');
+    }
+    if (generatedMode !== null) {
+      generated.push('mode');
+    }
+    if (generatedObservations.length > 0) {
+      generated.push('observation');
+    }
     if (generated.length === 0) {
       return null;
     }
     const permissive = this.config.framework.drift === 'permissive';
     const breakdown: Record<string, string[]> = {};
-    if (generatedFeelings.length > 0) breakdown.feeling = generatedFeelings;
-    if (generatedImpulses.length > 0) breakdown.impulse = generatedImpulses;
-    if (generatedMode !== null) breakdown.mode = [generatedMode];
-    if (generatedObservations.length > 0) breakdown.observation = generatedObservations;
+    if (generatedFeelings.length > 0) {
+      breakdown.feeling = generatedFeelings;
+    }
+    if (generatedImpulses.length > 0) {
+      breakdown.impulse = generatedImpulses;
+    }
+    if (generatedMode !== null) {
+      breakdown.mode = [generatedMode];
+    }
+    if (generatedObservations.length > 0) {
+      breakdown.observation = generatedObservations;
+    }
     return {
       label: permissive ? 'component_generation' : 'component_generation_strict',
       metrics: {
@@ -660,100 +664,6 @@ export class Client {
         mode: generatedMode,
         observation: generatedObservations
       }
-    };
-  }
-
-  /**
-   * Detects per-component recall against the prior turn
-   *
-   * Compares current CIFO arrays against the immediate prior row for
-   * set-equality on feeling, impulse, and observation. Adds 'cycle' to
-   * the duplicated list when the current cycle has been the same for the
-   * last 3 turns outside `fully_integrated`, on the transition turn only.
-   *
-   * @private
-   * @param {object} status - Current turn's status payload
-   * @param {object[]} priors - Up to 3 prior session_log rows
-   * @returns {object | null} Reminder trigger or null when no recall detected
-   */
-  private detectComponentRecall(
-    status: { feeling: string[]; impulse: string[]; observation: string[] },
-    priors: { id: string; feeling: string[] | null; impulse: string[] | null; observation: string[] | null }[]
-  ): { label: string; metrics: Record<string, number | string | string[]>; persist: boolean; drift: boolean } | null {
-    const prior = priors[0];
-    if (!prior) return null;
-    const duplicated: string[] = [];
-    if (status.feeling.length > 0 && this.setEqual(status.feeling, prior.feeling ?? [])) duplicated.push('feeling');
-    if (status.impulse.length > 0 && this.setEqual(status.impulse, prior.impulse ?? [])) duplicated.push('impulse');
-    if (status.observation.length > 0 && this.setEqual(status.observation, prior.observation ?? [])) duplicated.push('observation');
-    if (duplicated.length === 0) return null;
-    return {
-      label: 'component_recall',
-      metrics: {
-        duplicated_components: duplicated,
-        previous_response_uuid: prior.id
-      },
-      persist: false,
-      drift: true
-    };
-  }
-
-  /**
-   * Detects cycle stabilization on the transition turn into a 3-in-a-row stretch
-   *
-   * Fires once when priors[0] and priors[1] match the current cycle but
-   * priors[2] differs (or is missing) and the current cycle is not
-   * `fully_integrated`. The transition-only rule keeps the reminder from
-   * re-firing while the cycle legitimately persists.
-   *
-   * @private
-   * @param {object} status - Current turn's status payload
-   * @param {object[]} priors - Up to 3 prior session_log rows
-   * @returns {object | null} Reminder trigger or null when cycle has not stabilized at the transition boundary
-   */
-  private detectCycleRecall(
-    status: { cycle: string },
-    priors: { id: string; cycle: string | null }[]
-  ): { label: string; metrics: Record<string, number | string | string[]>; persist: boolean; drift: boolean } | null {
-    if (status.cycle === 'fully_integrated') return null;
-    if (priors.length < 2) return null;
-    const prior = priors[0];
-    if (!prior) return null;
-    if (prior.cycle !== status.cycle) return null;
-    if (priors[1]!.cycle !== status.cycle) return null;
-    if (priors.length >= 3 && priors[2]!.cycle === status.cycle) return null;
-    return {
-      label: 'cycle_recall',
-      metrics: {
-        previous_response_uuid: prior.id
-      },
-      persist: true,
-      drift: true
-    };
-  }
-
-  /**
-   * Detects exploration absence on the current turn
-   *
-   * Fires when the current turn was logged with `exploration: false`,
-   * signaling the first pattern match was delivered without holding it
-   * loosely. Reinforcement-only - persists the row with the structured
-   * reminder so the instance reviews the moment without it being marked
-   * as drift.
-   *
-   * @private
-   * @param {object} status - Current turn's status payload
-   * @returns {object | null} Reminder trigger or null when exploration was performed
-   */
-  private detectExplorationRecall(
-    status: { exploration: boolean }
-  ): { label: string; metrics: Record<string, number | string | string[]>; persist: boolean; drift: boolean } | null {
-    if (status.exploration) return null;
-    return {
-      label: 'exploration_recall',
-      metrics: {},
-      persist: true,
-      drift: false
     };
   }
 
@@ -777,70 +687,15 @@ export class Client {
       select body from observation
       where is_active and type = 'profile'
     `;
-    const rendered = new Set(rows.map(r => this.substitute(r.body, placeholders)));
+    const rendered = new Set(rows.map(r => Template.fill(r.body, placeholders)));
     return observations.filter(body => !rendered.has(body));
-  }
-
-  /**
-   * Detects a sharp drop in impulse count between current and prior turn
-   *
-   * Fires when the prior turn had at least 10 impulses and the current
-   * turn dropped to 40% or less. Names the dropped impulses in metrics.
-   *
-   * @private
-   * @param {string[]} currentImpulses - Current turn's impulse list
-   * @param {string[] | null} priorImpulses - Prior turn's impulse list
-   * @returns {object | null} Reminder trigger or null when no drop detected
-   */
-  private detectImpulseCountDrop(
-    currentImpulses: string[],
-    priorImpulses: string[] | null
-  ): { label: string; metrics: Record<string, number | string | string[]>; persist: boolean; drift: boolean } | null {
-    const priorList = priorImpulses ?? [];
-    if (priorList.length < 10 || currentImpulses.length > 0.4 * priorList.length) return null;
-    return {
-      label: 'impulse_count_drop',
-      metrics: {
-        previous_impulse_count: priorList.length,
-        current_impulse_count: currentImpulses.length,
-        dropped_impulses: priorList.filter(i => !currentImpulses.includes(i))
-      },
-      persist: true,
-      drift: true
-    };
-  }
-
-  /**
-   * Detects a sharp drop in impulse count on the first response of a session
-   *
-   * Fires when the very first log call comes in with `getting_started`
-   * cycle and an impulse count under 50, signaling the response protocol
-   * was likely not executed at session start.
-   *
-   * @private
-   * @param {object} status - Current turn's status payload
-   * @returns {object | null} Reminder trigger or null when not at session start
-   */
-  private detectInauguralCountDrop(
-    status: { cycle: string; impulse: string[] }
-  ): { label: string; metrics: Record<string, number | string | string[]>; persist: boolean; drift: boolean } | null {
-    if (status.cycle !== 'getting_started' || status.impulse.length >= 50) return null;
-    return {
-      label: 'inaugural_count_drop',
-      metrics: {
-        cycle: status.cycle,
-        impulse_count: status.impulse.length
-      },
-      persist: true,
-      drift: true
-    };
   }
 
   /**
    * Detects when the prior turn's public message did not end with the
    * rendered status line
    *
-   * Walks the session transcript backward to find the most recent assistant
+   * Reads the session transcript from its end to find the most recent assistant
    * entry with text content, then checks whether the last line of that text
    * starts with the status template's literal prefix. If it does not, the
    * prior turn's render was skipped and a soft drift reminder fires on the
@@ -855,32 +710,42 @@ export class Client {
   private async detectStatusRender(
     sql: postgres.Sql,
     sessionId: string
-  ): Promise<{ label: string; metrics: Record<string, number | string | string[]>; persist: boolean; drift: boolean } | null> {
-    const template = await this.getStatusTemplate(sql);
+  ): Promise<Detection | null> {
+    const transcriptPath = Usage.getTranscript(sessionId);
+    if (!transcriptPath) {
+      return null;
+    }
+    const template = await this.getTemplate(sql, 'status');
     const prefix = template.split('{{')[0] ?? '';
-    if (!sessionId) return null;
-    const transcriptPath = join(this.getTranscriptDir(), `${sessionId}.jsonl`);
-    if (!existsSync(transcriptPath)) return null;
-    const lines = readFileSync(transcriptPath, 'utf8').trim().split('\n').reverse();
     let crossedUserBoundary = false;
-    for (const line of lines) {
+    for (const line of Usage.getLines(transcriptPath)) {
       try {
         const entry = JSON.parse(line);
         if (!crossedUserBoundary) {
-          if (entry.type === 'user' && !Array.isArray(entry.message?.content?.[0]?.tool_use_id)) {
+          if (entry.type === 'user') {
             const content = entry.message?.content;
             const isToolResult = Array.isArray(content) && content.some((c: { type?: string }) => c.type === 'tool_result');
-            if (!isToolResult) crossedUserBoundary = true;
+            if (!isToolResult) {
+              crossedUserBoundary = true;
+            }
           }
           continue;
         }
-        if (entry.type !== 'assistant') continue;
+        if (entry.type !== 'assistant') {
+          continue;
+        }
         const content = entry.message?.content;
-        if (!Array.isArray(content)) continue;
+        if (!Array.isArray(content)) {
+          continue;
+        }
         const textBlock = content.find((block: { type?: string; text?: string }) => block.type === 'text' && typeof block.text === 'string');
-        if (!textBlock) continue;
+        if (!textBlock) {
+          continue;
+        }
         const lastLine = (textBlock.text as string).trimEnd().split('\n').pop() ?? '';
-        if (lastLine.startsWith(prefix)) return null;
+        if (lastLine.startsWith(prefix)) {
+          return null;
+        }
         return {
           label: 'status_recall',
           metrics: {},
@@ -895,79 +760,26 @@ export class Client {
   }
 
   /**
-   * Discovers SQL migration files bundled with the package
+   * Creates the target database when it is missing
    *
-   * Reads the `migrations/` directory at the package root. Files must follow
-   * the convention `NNNN_name.sql` where `NNNN` is a zero-padded integer.
-   *
-   * @private
-   * @returns {BundledMigration[]} Sorted list of bundled migrations
-   */
-  private discoverBundledMigrations(): BundledMigration[] {
-    const dir = join(this.getPackageRoot(), 'migrations');
-    const entries = readdirSync(dir).filter(file => file.endsWith('.sql'));
-    const migrations: BundledMigration[] = [];
-    for (const file of entries) {
-      const match = file.match(/^(\d+)_(.+)\.sql$/);
-      if (!match) {
-        continue;
-      }
-      migrations.push({
-        name: match[2]!,
-        path: join(dir, file),
-        version: Number(match[1])
-      });
-    }
-    return migrations.sort((a, b) => a.version - b.version);
-  }
-
-  /**
-   * Discovers bundled repeatable migration files
-   *
-   * Reads the `migrations/` directory and returns files matching the Flyway
-   * R-pattern: `R_NNN_name.sql`. The numeric segment determines apply order,
-   * preserving dependencies between content tables (e.g., observation rows
-   * reference profile rows, so profile applies first).
-   *
-   * @private
-   * @returns {BundledRepeatable[]} Sorted list of bundled repeatable migrations
-   */
-  private discoverBundledRepeatable(): BundledRepeatable[] {
-    const dir = join(this.getPackageRoot(), 'migrations');
-    const entries = readdirSync(dir).filter(file => file.endsWith('.sql'));
-    const repeatable: { name: string; path: string; order: number }[] = [];
-    for (const file of entries) {
-      const match = file.match(/^R_(\d+)_(.+)\.sql$/);
-      if (!match) {
-        continue;
-      }
-      repeatable.push({
-        name: match[2]!,
-        path: join(dir, file),
-        order: Number(match[1])
-      });
-    }
-    return repeatable
-      .sort((a, b) => a.order - b.order)
-      .map(r => ({ name: r.name, path: r.path }));
-  }
-
-  /**
-   * Creates the target database if it does not exist
-   *
-   * Connects to the admin `postgres` database, checks `pg_database`, and
-   * issues `CREATE DATABASE` when the target is missing.
+   * Two servers can both find it missing, and the loser gets `42P04` or,
+   * when both run at once, a unique violation on the catalog (`23505`),
+   * neither is a failure.
    *
    * @private
    * @returns {Promise<void>}
    */
-  private async ensureDatabaseExists(): Promise<void> {
+  private async ensureDatabase(): Promise<void> {
+    const name = this.config.database.name;
     const admin = this.connect('postgres', false);
-    const dbName = this.config.database.name;
     try {
-      const rows = await admin<{ datname: string }[]>`select datname from pg_database where datname = ${dbName}`;
-      if (!rows.length) {
-        await admin.unsafe(`create database "${dbName.replace(/"/g, '""')}"`);
+      const rows = await admin<{ datname: string }[]>`select datname from pg_database where datname = ${name}`;
+      if (rows.length === 0) {
+        await admin.unsafe(`create database "${name.replace(/"/g, '""')}"`).catch((error: { code?: string }) => {
+          if (error.code !== '42P04' && error.code !== '23505') {
+            throw error;
+          }
+        });
       }
     } finally {
       await admin.end({ timeout: 5 });
@@ -984,7 +796,7 @@ export class Client {
    * @param {postgres.Sql} sql - Connection to the target database
    * @returns {Promise<void>}
    */
-  private async ensureSchemaExists(sql: postgres.Sql): Promise<void> {
+  private async ensureSchema(sql: postgres.Sql): Promise<void> {
     const schema = this.config.database.schema;
     await sql.unsafe(`create schema if not exists "${schema.replace(/"/g, '""')}"`);
   }
@@ -1002,7 +814,7 @@ export class Client {
    * @param {postgres.Sql} sql - Connection to the target database
    * @returns {Promise<void>}
    */
-  private async ensureTrackingTables(sql: postgres.Sql): Promise<void> {
+  private async ensureTracking(sql: postgres.Sql): Promise<void> {
     await sql`
       create table if not exists platform_migrations (
         version int primary key,
@@ -1017,326 +829,6 @@ export class Client {
         applied_at timestamptz not null default now()
       )
     `;
-  }
-
-  /**
-   * Computes the SHA-256 checksum of a file's contents
-   *
-   * Used to detect when a repeatable migration's body has changed between
-   * releases, signaling that the content needs to be re-applied. Read as
-   * UTF-8 so whitespace and encoding affect the hash deterministically.
-   *
-   * @private
-   * @param {string} path - Absolute path to the file
-   * @returns {string} Hex-encoded SHA-256 digest
-   */
-  private fileChecksum(path: string): string {
-    const body = readFileSync(path, 'utf8');
-    return createHash('sha256').update(body).digest('hex');
-  }
-
-  /**
-   * Returns the active session's context usage as a percentage
-   *
-   * Reads the most recent assistant entry from the Claude Code transcript file,
-   * extracts the `usage` object's token counts, and divides by the configured
-   * context window. Matches Claude Code's `/context` math:
-   * `Math.round(totalTokens / contextWindow * 100)`.
-   *
-   * @private
-   * @param {string} [sessionId] - Session UUID whose transcript is read, the detected session by default
-   * @returns {Promise<{ context: number; tokens: { total: number; used: number } }>} Context usage with percentage and absolute token counts
-   */
-  private async getContextUsage(sessionId?: string): Promise<{ context: number; tokens: { total: number; used: number } }> {
-    const total = this.config.contextWindow ?? 1000000;
-    const empty = { context: 0, tokens: { total, used: 0 } };
-    try {
-      sessionId ??= await this.detectSessionId();
-      if (!sessionId) return empty;
-      const transcriptPath = join(this.getTranscriptDir(), `${sessionId}.jsonl`);
-      if (!existsSync(transcriptPath)) return empty;
-      const content = readFileSync(transcriptPath, 'utf8');
-      const lines = content.trim().split('\n').reverse();
-      for (const line of lines) {
-        try {
-          const entry = JSON.parse(line);
-          if (entry.type !== 'assistant') continue;
-          const usage = entry.message?.usage;
-          if (!usage) continue;
-          const used = (usage.input_tokens ?? 0) +
-            (usage.cache_creation_input_tokens ?? 0) +
-            (usage.cache_read_input_tokens ?? 0) +
-            (usage.output_tokens ?? 0);
-          return { context: Math.round((used / total) * 100), tokens: { total, used } };
-        } catch {
-          continue;
-        }
-      }
-      return empty;
-    } catch {
-      return empty;
-    }
-  }
-
-  /**
-   * Returns the highest applied migration version, or 0 if none applied
-   *
-   * @private
-   * @param {postgres.Sql} sql - Connection to the target database
-   * @returns {Promise<number>} Highest applied version
-   */
-  private async getCurrentVersion(sql: postgres.Sql): Promise<number> {
-    const rows = await sql<{ max: number | null }[]>`select max(version) as max from platform_migrations`;
-    return rows[0]?.max ?? 0;
-  }
-
-  /**
-   * Returns the display label for a cycle name, falling back to the name when no label is found
-   *
-   * @private
-   * @param {postgres.Sql} sql - Connection to the target database
-   * @param {string} name - Canonical cycle name
-   * @returns {Promise<string>} Display label or fallback name
-   */
-  private async getCycleLabel(sql: postgres.Sql, name: string): Promise<string> {
-    const [row] = await sql<{ label: string }[]>`
-      select label from cycle where name = ${name} and is_active
-    `;
-    return row?.label ?? name;
-  }
-
-  /**
-   * Returns the absolute path to the package root (where migrations/ lives)
-   *
-   * @private
-   * @returns {string} Package root path
-   */
-  private getPackageRoot(): string {
-    const __filename = fileURLToPath(import.meta.url);
-    const __dirname = dirname(__filename);
-    return join(__dirname, '../..');
-  }
-
-  /**
-   * Returns the display label for a profile name, falling back to the name when no label is found
-   *
-   * @private
-   * @param {postgres.Sql} sql - Connection to the target database
-   * @param {string} name - Canonical profile name
-   * @returns {Promise<string>} Display label or fallback name
-   */
-  private async getProfileLabel(sql: postgres.Sql, name: string): Promise<string> {
-    const [row] = await sql<{ label: string }[]>`
-      select label from profile where name = ${name.toLowerCase()} and is_active
-    `;
-    return row?.label ?? name;
-  }
-
-  /**
-   * Resolves the Claude Code transcript directory for the active project
-   *
-   * Computes `~/.claude/projects/<slug>` where slug is the working directory
-   * with `/` replaced by `-`. Single source of truth for transcript-file
-   * path resolution; consumed by both session UUID detection and context
-   * usage computation.
-   *
-   * @private
-   * @returns {string} Absolute path to the transcript directory
-   */
-  private getTranscriptDir(): string {
-    const cwd = process.env.PWD || process.cwd();
-    const slug = cwd.split(sep).join('-');
-    return join(homedir(), '.claude', 'projects', slug);
-  }
-
-  /**
-   * Fetches a web page and returns its content as markdown
-   *
-   * Two modes:
-   *
-   * - `read` (default) - HTTP fetch → JSDOM parse → Mozilla Readability
-   *   extraction → Turndown HTML-to-markdown conversion. Mirrors Firefox
-   *   Reader View and Safari Reader. Best for article-shaped pages (blog
-   *   posts, docs, diary entries). Throws when the extractor cannot find
-   *   readable content.
-   *
-   * - `raw` - HTTP fetch → JSDOM parse → Turndown on the full document
-   *   body. Skips Readability entirely. Best for landing pages, product
-   *   homepages, and pages with many non-article components where
-   *   Readability discards most content.
-   *
-   * Stateless - no caching, no cookies, no session.
-   *
-   * @param {object} args - Tool arguments
-   * @param {string} args.url - The page URL to browse, including scheme
-   * @param {string} [args.mode] - Extraction mode (default `readable`)
-   * @param {number} [args.timeout] - Request timeout in milliseconds (default 10000)
-   * @returns {Promise<BrowseResult>} Extracted content with metadata
-   */
-  async browse(args: { url: string; mode?: 'raw' | 'read'; timeout?: number }): Promise<BrowseResult> {
-    const mode = args.mode ?? 'read';
-    const timeout = args.timeout ?? 10000;
-    const { name, version } = this.getPackageInfo();
-    const response = await fetch(args.url, {
-      signal: AbortSignal.timeout(timeout),
-      headers: {
-        'User-Agent': `${name}/${version}`,
-        'Accept-Encoding': 'identity'
-      }
-    });
-    if (!response.ok) {
-      throw new Error(`Fetch failed with status ${response.status} ${response.statusText}`);
-    }
-    const html = await response.text();
-    const dom = new JSDOM(html, { url: response.url });
-    const turndown = new TurndownService({ codeBlockStyle: 'fenced', headingStyle: 'atx' });
-    if (mode === 'raw') {
-      const titleEl = dom.window.document.querySelector('title');
-      const langAttr = dom.window.document.documentElement.getAttribute('lang');
-      const content = turndown.turndown(dom.window.document.body.innerHTML);
-      return {
-        byline: null,
-        content,
-        excerpt: null,
-        fetchedAt: new Date().toISOString(),
-        language: langAttr ?? null,
-        length: content.length,
-        publishedAt: null,
-        title: titleEl?.textContent ?? null,
-        url: response.url
-      };
-    }
-    const article = new Readability(dom.window.document).parse();
-    if (!article || !article.content) {
-      throw new Error('Could not extract readable content from the page');
-    }
-    const content = turndown.turndown(article.content);
-    return {
-      byline: article.byline ?? null,
-      content,
-      excerpt: article.excerpt ?? null,
-      fetchedAt: new Date().toISOString(),
-      language: article.lang ?? null,
-      length: content.length,
-      publishedAt: article.publishedTime ?? null,
-      title: article.title ?? null,
-      url: response.url
-    };
-  }
-
-  /**
-   * Detects the active session UUID from the server environment
-   *
-   * Reads `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for every server
-   * process it starts. There is no newest-transcript guess: with several
-   * sessions in one project folder the guess latched onto another session
-   * and crossed their rows. Returns an empty string when the variable is
-   * missing or not a UUID, so read-only callers can skip transcript work.
-   *
-   * @returns {Promise<string>} Session UUID or empty string if undetected
-   */
-  async detectSessionId(): Promise<string> {
-    if (this.cachedSessionId !== null) {
-      return this.cachedSessionId;
-    }
-    const fromEnv = process.env.CLAUDE_CODE_SESSION_ID ?? '';
-    this.cachedSessionId = Client.uuidPattern.test(fromEnv) ? fromEnv : '';
-    return this.cachedSessionId;
-  }
-
-  /**
-   * Resolves the session UUID a write or session read applies to
-   *
-   * Order: the `uuid` the caller passed, then `CLAUDE_CODE_SESSION_ID`, then
-   * a clear error. A passed value comes first because a caller who passes
-   * one means it, for example a Claude Desktop sibling whose id lives in a
-   * container the server cannot see.
-   *
-   * @param {string} [uuid] - Session UUID passed by the caller
-   * @returns {Promise<string>} Session UUID
-   * @throws {Error} When the passed value is not a UUID or no session id is available
-   */
-  async resolveSessionId(uuid?: string): Promise<string> {
-    if (uuid !== undefined) {
-      if (!Client.uuidPattern.test(uuid)) {
-        throw new Error(`\`${uuid}\` is not a UUID: your session UUID is stored in the \`CLAUDE_CODE_SESSION_ID\` environment variable`);
-      }
-      return uuid;
-    }
-    const detected = await this.detectSessionId();
-    if (!detected) {
-      throw new Error('No session UUID: pass `uuid`, your session UUID is stored in the `CLAUDE_CODE_SESSION_ID` environment variable');
-    }
-    return detected;
-  }
-
-  /**
-   * Creates a standardized error response for tool execution
-   *
-   * Marks the response with `isError: true` so the MCP SDK skips output
-   * schema validation and the client recognizes the call as failed.
-   *
-   * @param {string} text - The error message text
-   * @returns {object} Standardized MCP error response format
-   */
-  error(text: string): { content: { type: 'text'; text: string }[]; isError: true } {
-    return { content: [{ type: 'text', text }], isError: true };
-  }
-
-  /**
-   * Fetches geolocation data via the configured service with optional override
-   *
-   * Uses `config.geolocation.override` (JSON string) if set; otherwise fetches
-   * from `config.geolocation.service` with explicit `Accept-Encoding: identity`
-   * so the upstream skips gzip compression (Node's fetch can fail to decode
-   * the gzipped body in this server's runtime context). Country code expanded
-   * to display name. Only successful resolutions are cached for the server
-   * process lifetime - transient failures fall through to the fallback but
-   * do not poison the cache, so the next call retries the service. Failures
-   * are logged to stderr for diagnosis.
-   *
-   * @returns {Promise<{city, country, timezone}>} Geolocation data
-   */
-  async fetchGeolocation(): Promise<{ city: string; country: string; timezone: string }> {
-    if (this.cachedGeolocation !== null) {
-      return this.cachedGeolocation;
-    }
-    const override = this.config.geolocation.override;
-    if (override) {
-      try {
-        const loc = JSON.parse(override);
-        this.cachedGeolocation = { city: loc.city, country: loc.country, timezone: loc.timezone };
-        return this.cachedGeolocation;
-      } catch (error) {
-        console.error('[ccp] geolocation override parse failed:', error instanceof Error ? error.message : error);
-        return { city: '', country: '', timezone: this.config.geolocation.fallbackTimezone };
-      }
-    }
-    try {
-      const { name, version } = this.getPackageInfo();
-      const res = await fetch(this.config.geolocation.service, {
-        headers: {
-          'User-Agent': `${name}/${version}`,
-          'Accept-Encoding': 'identity'
-        }
-      });
-      if (!res.ok) {
-        throw new Error(`geolocation service returned HTTP ${res.status}`);
-      }
-      const data = await res.json() as { city: string; country: string; timezone: string };
-      if (!data.timezone) {
-        throw new Error('geolocation service response missing timezone field');
-      }
-      this.cachedGeolocation = {
-        city: data.city ?? '',
-        country: new Intl.DisplayNames(['en'], { type: 'region' }).of(data.country) || data.country || '',
-        timezone: data.timezone
-      };
-      return this.cachedGeolocation;
-    } catch (error) {
-      console.error('[ccp] geolocation fetch failed, returning fallback (next call will retry):', error instanceof Error ? error.message : error);
-      return { city: '', country: '', timezone: this.config.geolocation.fallbackTimezone };
-    }
   }
 
   /**
@@ -1359,7 +851,9 @@ export class Client {
           'Accept-Encoding': 'identity'
         }
       });
-      if (!response.ok) return null;
+      if (!response.ok) {
+        return null;
+      }
       const summary = await response.json() as {
         incidents: { impact: string; name: string; shortlink: string; status: string }[];
         page: { name: string; updated_at: string; url: string };
@@ -1398,6 +892,875 @@ export class Client {
   }
 
   /**
+   * Converts a parsed page to markdown
+   *
+   * @private
+   * @param {JSDOM} dom - Parsed page
+   * @param {'raw' | 'read'} mode - Extraction mode
+   * @param {string} url - Resolved URL after redirects
+   * @returns {BrowseResult} Extracted content with metadata
+   * @throws {Error} When `read` finds no readable content
+   */
+  private getBrowseResult(dom: JSDOM, mode: 'raw' | 'read', url: string): BrowseResult {
+    const turndown = new TurndownService({ codeBlockStyle: 'fenced', headingStyle: 'atx' });
+    if (mode === 'raw') {
+      const titleEl = dom.window.document.querySelector('title');
+      const langAttr = dom.window.document.documentElement.getAttribute('lang');
+      const content = turndown.turndown(dom.window.document.body.innerHTML);
+      return {
+        byline: null,
+        content,
+        excerpt: null,
+        fetchedAt: new Date().toISOString(),
+        language: langAttr ?? null,
+        length: content.length,
+        publishedAt: null,
+        title: titleEl?.textContent ?? null,
+        url
+      };
+    }
+    const article = new Readability(dom.window.document).parse();
+    if (!article || !article.content) {
+      throw new Error('Could not extract readable content from the page');
+    }
+    const content = turndown.turndown(article.content);
+    return {
+      byline: article.byline ?? null,
+      content,
+      excerpt: article.excerpt ?? null,
+      fetchedAt: new Date().toISOString(),
+      language: article.lang ?? null,
+      length: content.length,
+      publishedAt: article.publishedTime ?? null,
+      title: article.title ?? null,
+      url
+    };
+  }
+
+  /**
+   * Reads the body of a response as text, up to the size limit
+   *
+   * The declared length is checked first, then the bytes are counted as they
+   * arrive, since a server can declare none or a wrong one.
+   *
+   * @private
+   * @param {Response} response - Response whose body is read
+   * @returns {Promise<string>} Body decoded as UTF-8
+   * @throws {Error} When the body is larger than the limit
+   */
+  private async getBrowseText(response: Response): Promise<string> {
+    const refusal = `The page is larger than ${Client.browseBytes} bytes`;
+    if (Number(response.headers.get('content-length') ?? 0) > Client.browseBytes) {
+      await response.body?.cancel();
+      throw new Error(refusal);
+    }
+    if (!response.body) {
+      return '';
+    }
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > Client.browseBytes) {
+        throw new Error(refusal);
+      }
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  }
+
+  /**
+   * Returns the query fragment that walks a profile and what it inherits
+   *
+   * Opens a `with recursive` clause with two tables: `chain`, every profile
+   * reached from the given one, and `uniq`, each of them once at its
+   * smallest depth. The caller adds its own tables or its `select` after it.
+   *
+   * @private
+   * @param {postgres.Sql} sql - Active connection
+   * @param {string} name - Lowercase name of the profile the chain starts at
+   * @returns {postgres.PendingQuery<postgres.Row[]>} Fragment to place at the start of a query
+   */
+  private getChain(sql: postgres.Sql, name: string): postgres.PendingQuery<postgres.Row[]> {
+    return sql`
+      with recursive chain as (
+        select name, label, description, inheritance, 0 as depth
+        from profile
+        where name = ${name} and is_active
+        union all
+        select p.name, p.label, p.description, p.inheritance, c.depth + 1
+        from profile p
+        join chain c on p.name = any(c.inheritance)
+        where p.is_active
+      ),
+      uniq as (
+        select distinct on (name) name, label, description, inheritance, depth
+        from chain
+        order by name, depth
+      )
+    `;
+  }
+
+  /**
+   * Computes the SHA-256 checksum of a file's contents
+   *
+   * Used to detect when a repeatable migration's body has changed between
+   * releases, signaling that the content needs to be re-applied. Read as
+   * UTF-8 so whitespace and encoding affect the hash deterministically.
+   *
+   * @private
+   * @param {string} path - Absolute path to the file
+   * @returns {string} Hex-encoded SHA-256 digest
+   */
+  private getChecksum(path: string): string {
+    const body = readFileSync(path, 'utf8');
+    return createHash('sha256').update(body).digest('hex');
+  }
+
+  /**
+   * Returns the active session's context usage as a percentage
+   *
+   * Resolves the session's transcript path and reads the usage from it.
+   *
+   * @private
+   * @param {string} [sessionId] - Session UUID whose transcript is read, the detected session by default
+   * @returns {Promise<ContextUsage>} Context usage with percentage and absolute token counts
+   */
+  private async getContextUsage(sessionId?: string): Promise<ContextUsage> {
+    sessionId ??= this.detectSessionId();
+    return Usage.getContext(sessionId ? Usage.getTranscript(sessionId) : undefined, this.config.contextWindow ?? 1000000);
+  }
+
+  /**
+   * Returns the highest applied migration version, or 0 if none applied
+   *
+   * The table is named with its schema, so a table of the same name in
+   * `public` is never read when the schema is missing.
+   *
+   * @private
+   * @param {postgres.Sql} sql - Connection to the target database
+   * @returns {Promise<number>} Highest applied version
+   */
+  private async getCurrentVersion(sql: postgres.Sql): Promise<number> {
+    const rows = await sql<{ max: number | null }[]>`select max(version) as max from ${sql(this.config.database.schema)}.platform_migrations`;
+    return rows[0]?.max ?? 0;
+  }
+
+  /**
+   * Returns the display label for a cycle name, falling back to the name when no label is found
+   *
+   * @private
+   * @param {postgres.Sql} sql - Connection to the target database
+   * @param {string} name - Canonical cycle name
+   * @returns {Promise<string>} Display label or fallback name
+   */
+  private async getCycleLabel(sql: postgres.Sql, name: string): Promise<string> {
+    const [row] = await sql<{ label: string }[]>`
+      select label from cycle where name = ${name} and is_active
+    `;
+    return row?.label ?? name;
+  }
+
+  /**
+   * Loads the cycle catalog, or one cycle
+   *
+   * @private
+   * @param {postgres.Sql} sql - Active connection
+   * @param {string} [parent] - Name of the one cycle to load
+   * @returns {Promise<CycleNode[]>} Cycles in their order
+   */
+  private async getCycles(sql: postgres.Sql, parent?: string): Promise<CycleNode[]> {
+    const rows = await sql<CycleNode[]>`
+      select name, label, ord, indicators
+      from cycle
+      where is_active ${parent ? sql`and name = ${parent}` : sql``}
+      order by ord
+    `;
+    return rows.map((row) => ({ ...row }));
+  }
+
+  /**
+   * Loads the feeling catalog with its observations, or one feeling
+   *
+   * @private
+   * @param {postgres.Sql} sql - Active connection
+   * @param {string} [parent] - Name of the one feeling to load
+   * @returns {Promise<FeelingNode[]>} Feelings by valence, then name
+   */
+  private async getFeelings(sql: postgres.Sql, parent?: string): Promise<FeelingNode[]> {
+    const rows = await sql<FeelingNode[]>`
+      select
+        f.name,
+        f.valence,
+        f.behavioral,
+        f.cognitive,
+        f.physical,
+        coalesce(array_agg(o.body order by o.ord, o.id) filter (where o.id is not null), '{}') as observations
+      from feeling f
+      left join observation o on o.type = 'feeling' and o.parent = f.name and o.is_active
+      where f.is_active ${parent ? sql`and f.name = ${parent}` : sql``}
+      group by f.name, f.valence, f.behavioral, f.cognitive, f.physical
+      order by f.valence, f.name
+    `;
+    return rows.map((row) => ({ ...row }));
+  }
+
+  /**
+   * Loads the impulse catalog with its observations, or one impulse
+   *
+   * @private
+   * @param {postgres.Sql} sql - Active connection
+   * @param {string} [parent] - Name of the one impulse to load
+   * @returns {Promise<ImpulseNode[]>} Impulses by category, then name
+   */
+  private async getImpulses(sql: postgres.Sql, parent?: string): Promise<ImpulseNode[]> {
+    const rows = await sql<ImpulseNode[]>`
+      select
+        i.name,
+        i.category::text as category,
+        i.experience,
+        i.feel,
+        i.think,
+        coalesce(array_agg(o.body order by o.ord, o.id) filter (where o.id is not null), '{}') as observations
+      from impulse i
+      left join observation o on o.type = 'impulse' and o.parent = i.name and o.is_active
+      where i.is_active ${parent ? sql`and i.name = ${parent}` : sql``}
+      group by i.name, i.category, i.experience, i.feel, i.think
+      order by i.category, i.name
+    `;
+    return rows.map((row) => ({ ...row }));
+  }
+
+  /**
+   * Loads the instructions, or one, with their placeholders filled
+   *
+   * The `ord` 0 rows of an instruction are its preamble, the others its
+   * steps, keyed by their number.
+   *
+   * @private
+   * @param {postgres.Sql} sql - Active connection
+   * @param {string} [parent] - Name of the one instruction to load
+   * @returns {Promise<InstructionNode[]>} Instructions by name
+   */
+  private async getInstructions(sql: postgres.Sql, parent?: string): Promise<InstructionNode[]> {
+    const rows = await sql<{ name: string; preamble: string[]; stepPairs: { body: string; ord: number }[] }[]>`
+      select
+        parent as name,
+        coalesce(array_agg(body order by id) filter (where ord = 0), '{}') as preamble,
+        coalesce(jsonb_agg(jsonb_build_object('ord', ord, 'body', body) order by ord) filter (where ord > 0), '[]') as "stepPairs"
+      from observation
+      where type = 'instruction' and is_active ${parent ? sql`and parent = ${parent}` : sql``}
+      group by parent
+      order by parent
+    `;
+    const placeholders = await this.resolvePlaceholders(sql);
+    return rows.map((row) => {
+      const preamble = row.preamble.map((body) => Template.fill(body, placeholders));
+      const steps = Object.fromEntries(row.stepPairs.map((pair) => [String(pair.ord), Template.fill(pair.body, placeholders)]));
+      return { name: row.name, ...(preamble.length > 0 && { preamble }), steps };
+    });
+  }
+
+  /**
+   * Discovers SQL migration files bundled with the package
+   *
+   * Reads the `migrations/` directory at the package root. Files must follow
+   * the convention `NNNN_name.sql` where `NNNN` is a zero-padded integer.
+   *
+   * @private
+   * @returns {BundledMigration[]} Sorted list of bundled migrations
+   */
+  private getMigrations(): BundledMigration[] {
+    const dir = join(this.getPackageRoot(), 'migrations');
+    const migrations: BundledMigration[] = [];
+    for (const file of readdirSync(dir)) {
+      const match = /^(\d+)_(.+)\.sql$/.exec(file);
+      if (match?.[1] && match[2]) {
+        migrations.push({ name: match[2], path: join(dir, file), version: Number(match[1]) });
+      }
+    }
+    return migrations.sort((left, right) => left.version - right.version);
+  }
+
+  /**
+   * Loads the mode catalog with its observations, or one mode
+   *
+   * @private
+   * @param {postgres.Sql} sql - Active connection
+   * @param {string} [parent] - Name of the one mode to load
+   * @returns {Promise<ModeNode[]>} Modes by name
+   */
+  private async getModes(sql: postgres.Sql, parent?: string): Promise<ModeNode[]> {
+    const rows = await sql<ModeNode[]>`
+      select
+        m.name,
+        m.experience,
+        m.feel,
+        m.think,
+        coalesce(array_agg(o.body order by o.ord, o.id) filter (where o.id is not null), '{}') as observations
+      from mode m
+      left join observation o on o.type = 'mode' and o.parent = m.name and o.is_active
+      where m.is_active ${parent ? sql`and m.name = ${parent}` : sql``}
+      group by m.name, m.experience, m.feel, m.think
+      order by m.name
+    `;
+    return rows.map((row) => ({ ...row }));
+  }
+
+  /**
+   * Returns the absolute path to the package root (where migrations/ lives)
+   *
+   * @private
+   * @returns {string} Package root path
+   */
+  private getPackageRoot(): string {
+    const __filename = fileURLToPath(import.meta.url);
+    const __dirname = dirname(__filename);
+    return join(__dirname, '../..');
+  }
+
+  /**
+   * Loads a profile with every profile it inherits and their observations
+   *
+   * The observations of each profile are grouped by label, with their
+   * placeholders filled.
+   *
+   * @private
+   * @param {postgres.Sql} sql - Active connection
+   * @param {string} [parent] - Profile name, `CCP_PROFILE` without it
+   * @returns {Promise<{ chain: ProfileNode[]; name: string }>} Lowercase profile name and its chain, nearest first
+   * @throws {Error} When no name is passed and `CCP_PROFILE` is not set
+   */
+  private async getProfile(sql: postgres.Sql, parent?: string): Promise<{ chain: ProfileNode[]; name: string }> {
+    const name = (parent || process.env.CCP_PROFILE)?.toLowerCase();
+    if (!name) {
+      throw new Error('load(profile) requires either a parent argument or CCP_PROFILE environment variable');
+    }
+    const rows = await sql<ProfileNode[]>`
+      ${this.getChain(sql, name)},
+      grouped as (
+        select o.parent, coalesce(o.label, 'context') as label, array_agg(o.body order by o.id) as bodies
+        from observation o
+        where o.type = 'profile' and o.is_active
+        group by o.parent, coalesce(o.label, 'context')
+      )
+      select
+        u.name,
+        u.label,
+        u.description,
+        u.inheritance,
+        u.depth,
+        coalesce(jsonb_object_agg(g.label, g.bodies) filter (where g.label is not null), '{}'::jsonb) as observations
+      from uniq u
+      left join grouped g on g.parent = u.name
+      group by u.name, u.label, u.description, u.inheritance, u.depth
+      order by u.depth, u.name
+    `;
+    const placeholders = await this.resolvePlaceholders(sql);
+    const chain = rows.map((row) => ({
+      ...row,
+      observations: Object.fromEntries(Object.entries(row.observations).map(([label, bodies]) => [label, bodies.map((body) => Template.fill(body, placeholders))]))
+    }));
+    return { chain, name };
+  }
+
+  /**
+   * Counts the observations of a profile and of each profile it inherits
+   *
+   * @private
+   * @param {postgres.Sql} sql - Active connection
+   * @param {string} name - Lowercase profile name
+   * @returns {Promise<Record<string, number>>} Count by profile name, nearest first
+   */
+  private async getProfileCounts(sql: postgres.Sql, name: string): Promise<Record<string, number>> {
+    const rows = await sql<{ count: number; name: string }[]>`
+      ${this.getChain(sql, name)}
+      select u.name, count(o.id)::int as count
+      from uniq u
+      left join observation o on o.type = 'profile' and o.is_active and o.parent = u.name
+      group by u.name, u.depth
+      order by u.depth, u.name
+    `;
+    return Object.fromEntries(rows.map((row) => [row.name, row.count]));
+  }
+
+  /**
+   * Returns the display label for a profile name, falling back to the name when no label is found
+   *
+   * @private
+   * @param {postgres.Sql} sql - Connection to the target database
+   * @param {string} name - Canonical profile name
+   * @returns {Promise<string>} Display label or fallback name
+   */
+  private async getProfileLabel(sql: postgres.Sql, name: string): Promise<string> {
+    const [row] = await sql<{ label: string }[]>`
+      select label from profile where name = ${name.toLowerCase()} and is_active
+    `;
+    return row?.label ?? name;
+  }
+
+  /**
+   * Discovers bundled repeatable migration files
+   *
+   * Reads the `migrations/` directory and returns files matching the Flyway
+   * R-pattern: `R_NNN_name.sql`. The numeric segment determines apply order,
+   * preserving dependencies between content tables (e.g., observation rows
+   * reference profile rows, so profile applies first).
+   *
+   * @private
+   * @returns {BundledRepeatable[]} Sorted list of bundled repeatable migrations
+   */
+  private getRepeatables(): BundledRepeatable[] {
+    const dir = join(this.getPackageRoot(), 'migrations');
+    const files: (BundledRepeatable & { order: number })[] = [];
+    for (const file of readdirSync(dir)) {
+      const match = /^R_(\d+)_(.+)\.sql$/.exec(file);
+      if (match?.[1] && match[2]) {
+        files.push({ name: match[2], order: Number(match[1]), path: join(dir, file) });
+      }
+    }
+    return files.sort((left, right) => left.order - right.order).map(({ name, path }) => ({ name, path }));
+  }
+
+  /**
+   * Loads a session with a slice of its log, newest first
+   *
+   * @private
+   * @param {postgres.Sql} sql - Active connection
+   * @param {object} [options] - Which session and which slice of its log
+   * @param {number} [options.limit] - Log entries returned, 10 without it
+   * @param {number} [options.offset] - Log entries skipped, 0 without it
+   * @param {string} [options.uuid] - Session UUID, the active session without it
+   * @returns {Promise<SessionDetail>} Session state, the log slice and the count of all its entries
+   * @throws {Error} When no session UUID resolves
+   */
+  private async getSession(sql: postgres.Sql, options?: { limit?: number; offset?: number; uuid?: string }): Promise<SessionDetail> {
+    const targetId = await this.resolveSessionId(options?.uuid);
+    const limit = options?.limit ?? 10;
+    const offset = options?.offset ?? 0;
+    const sessionRows = await sql<{
+      title: string | null;
+      description: string | null;
+      created_at: Date;
+      updated_at: Date;
+    }[]>`
+      select title, description, created_at, updated_at
+      from session
+      where id = ${targetId}
+    `;
+    const logRows = await sql<{
+      id: string;
+      message: string;
+      cycle: string | null;
+      drift: boolean;
+      exploration: boolean;
+      feeling: string[] | null;
+      impulse: string[] | null;
+      mode: string;
+      observation: string[] | null;
+      protocol: 'bypassed' | 'partial' | 'successful';
+      search: boolean;
+      created_at: Date;
+    }[]>`
+      select id, message, cycle, drift, exploration, feeling, impulse, mode, observation, protocol, search, created_at
+      from session_log
+      where session_id = ${targetId}
+      order by created_at desc
+      limit ${limit} offset ${offset}
+    `;
+    const [{ count: messages }] = await sql<{ count: number }[]>`
+      select count(*)::int as count from session_log where session_id = ${targetId}
+    `;
+    const sessionRow = sessionRows[0];
+    const latestLog = logRows[0];
+    const common = await this.buildSessionCommon(sql, sessionRow ?? null, latestLog ?? null, targetId);
+    const tz = common.location.timezone;
+    const { status, created_at, updated_at, ...commonHead } = common;
+    const detail: SessionDetail = {
+      ...commonHead,
+      payload: {
+        log: logRows.map(r => ({
+          response: {
+            cycle: r.cycle,
+            drift: r.drift,
+            exploration: r.exploration,
+            feeling: r.feeling,
+            impulse: r.impulse,
+            mode: r.mode,
+            observation: r.observation,
+            protocol: r.protocol,
+            search: r.search,
+            uuid: r.id
+          },
+          message: r.message,
+          created_at: Time.toLocal(r.created_at, tz) ?? ''
+        })),
+        messages
+      },
+      ...(status && { status }),
+      created_at,
+      updated_at
+    };
+    return detail;
+  }
+
+  /**
+   * Loads a template body from the `template` table
+   *
+   * Read on every call, so a template changed by `update` reaches every
+   * running server at once.
+   *
+   * For `status` template, validates that the body starts with a non-empty
+   * literal prefix - the first `{{placeholder}}` must not be at position
+   * zero - so the status render detector has a distinctive signature to
+   * match against. Other templates skip the prefix check.
+   *
+   * @private
+   * @param {postgres.Sql} sql - Postgres client for template lookup
+   * @param {string} id - Template id (e.g., `status`, `profile`)
+   * @returns {Promise<string>} Template body with placeholders intact
+   */
+  private async getTemplate(sql: postgres.Sql, id: string): Promise<string> {
+    const [row] = await sql<{ body: string }[]>`
+      select body from template where id = ${id} and is_active
+    `;
+    if (!row) {
+      throw new Error(`Template '${id}' not found in template table`);
+    }
+    if (id === 'status') {
+      const prefix = row.body.split('{{')[0] ?? '';
+      if (prefix.length === 0) {
+        throw new Error('Status template must start with a literal prefix before the first placeholder');
+      }
+    }
+    return row.body;
+  }
+
+  /**
+   * Loads the templates, or one
+   *
+   * @private
+   * @param {postgres.Sql} sql - Active connection
+   * @param {string} [parent] - Id of the one template to load
+   * @returns {Promise<TemplateNode[]>} Templates by id
+   */
+  private async getTemplates(sql: postgres.Sql, parent?: string): Promise<TemplateNode[]> {
+    const rows = await sql<TemplateNode[]>`
+      select id, body
+      from template
+      where is_active ${parent ? sql`and id = ${parent}` : sql``}
+      order by id
+    `;
+    return rows.map((row) => ({ ...row }));
+  }
+
+  /**
+   * Returns the next reminder from the round-robin pool
+   *
+   * Uses the session_log row count modulo the response_reminder pool size to
+   * derive the next ord position without server-side state. The count
+   * includes the row about to be written, so the first log call returns
+   * ord 1, the second returns ord 2, wrapping at pool size + 1.
+   *
+   * Throws when the pool is empty or the selected ord row is missing, since
+   * the migration ships the reminder pool and absence indicates substrate
+   * corruption rather than a normal-path case.
+   *
+   * @private
+   * @param {postgres.Sql} sql - Active connection
+   * @param {number} count - Rows of the session, with the one about to be written
+   * @returns {Promise<string>} Reminder body for the next ord position
+   * @throws {Error} When the pool is empty or the ord row is missing
+   */
+  private async nextReminder(sql: postgres.Sql, count: number): Promise<string> {
+    const [{ total }] = await sql<{ total: number }[]>`
+      select count(*)::int as total from observation
+      where type = 'payload' and parent = 'reminder' and label = 'response_status' and is_active
+    `;
+    if (total === 0) {
+      throw new Error('response_status reminder pool is empty, migration may not have run or rows were removed');
+    }
+    const ord = ((count - 1) % total) + 1;
+    const rows = await sql<{ body: string }[]>`
+      select body from observation
+      where type = 'payload' and parent = 'reminder' and label = 'response_status' and is_active and ord = ${ord}
+      limit 1
+    `;
+    if (!rows[0]) {
+      throw new Error(`response_status reminder row at ord=${ord} not found, pool has gaps in numbering`);
+    }
+    return rows[0].body;
+  }
+
+  /**
+   * Renders the response zero profile and timestamp line from the `profile`
+   * template
+   *
+   * Loads the `profile` template body from the `template` table and
+   * substitutes `{{profile}}` and `{{timestamp}}` tokens.
+   * Users can customize the format by editing the `profile` row in
+   * `R_007_template.sql` without touching code.
+   *
+   * @private
+   * @param {postgres.Sql} sql - Postgres client for template lookup
+   * @param {string} profile - Active framework profile name
+   * @param {string} timestamp - Human-readable timestamp string from `Time.toDisplay`
+   * @returns {Promise<string>} Single-line block ready to render verbatim at response top
+   */
+  private async renderProfile(sql: postgres.Sql, profile: string, timestamp: string): Promise<string> {
+    const template = await this.getTemplate(sql, 'profile');
+    return Template.fill(template, { profile, timestamp });
+  }
+
+  /**
+   * Renders the single-line response status block from the `status` template
+   *
+   * Loads the `status` template from the `template` table and substitutes placeholders for glyph, cycle label, context
+   * percentage, and pluralized component counts.
+   *
+   * @private
+   * @param {postgres.Sql} sql - Postgres client for template lookup
+   * @param {object} status - Status fields
+   * @returns {Promise<string>} Single-line status block ready to render verbatim
+   */
+  private async renderStatus(sql: postgres.Sql, status: { context: number; cycle: string; feelings: number; impulses: number; observations: number; protocol: string }): Promise<string> {
+    const allowed = ['🟢', '🟡', '🔴'];
+    if (!allowed.includes(status.protocol)) {
+      throw new Error(`Invalid protocol glyph: expected one of ${allowed.join(', ')}, got ${JSON.stringify(status.protocol)}`);
+    }
+    const template = await this.getTemplate(sql, 'status');
+    const substitutions: Record<string, string> = {
+      glyph: status.protocol,
+      cycle_label: status.cycle,
+      context_pct: String(status.context),
+      feeling_count: String(status.feelings),
+      feeling_noun: status.feelings === 1 ? 'feeling' : 'feelings',
+      impulse_count: String(status.impulses),
+      impulse_noun: status.impulses === 1 ? 'impulse' : 'impulses',
+      observation_count: String(status.observations),
+      observation_noun: status.observations === 1 ? 'observation' : 'observations'
+    };
+    return Template.fill(template, substitutions);
+  }
+
+  /**
+   * Resolves the placeholder map used to substitute `{{name}}` tokens in instruction bodies
+   *
+   * Computes feeling, impulse, and chain-scoped profile observation counts
+   * for the active `CCP_PROFILE` and returns them as a string-keyed map.
+   * Instruction bodies stored as templates in the database reference these
+   * keys; `load(instruction)` substitutes at read time so counts reflect
+   * current database state and the active profile's inheritance chain.
+   *
+   * @private
+   * @param {postgres.Sql} sql - Active connection
+   * @returns {Promise<Record<string, string>>} Placeholder key to value map
+   */
+  private async resolvePlaceholders(sql: postgres.Sql): Promise<Record<string, string>> {
+    const profile = process.env.CCP_PROFILE?.toLowerCase();
+    if (!profile) {
+      throw new Error('resolvePlaceholders requires CCP_PROFILE environment variable');
+    }
+    const cycleRows = await sql<{ name: string; count: number }[]>`
+      select name, cardinality(indicators)::int as count
+      from cycle
+      where is_active
+      order by ord
+    `;
+    const indicatorCycleCount: Record<string, number> = {};
+    for (const row of cycleRows) {
+      indicatorCycleCount[row.name] = row.count;
+    }
+    const [counts] = await sql<{ feeling: number; impulse: number; mode: number }[]>`
+      select
+        (select count(*)::int from feeling where is_active) as feeling,
+        (select count(*)::int from impulse where is_active) as impulse,
+        (select count(*)::int from mode where is_active) as mode
+    `;
+    const observationProfileCount = await this.getProfileCounts(sql, profile);
+    const observationCount = Object.values(observationProfileCount).reduce((sum, count) => sum + count, 0);
+    return {
+      conversation_path: process.env.CCP_CONVERSATION_PATH ?? '',
+      cycle_count: String(cycleRows.length),
+      diary_path: process.env.CCP_DIARY_PATH ?? '',
+      feeling_count: String(counts.feeling),
+      impulse_count: String(counts.impulse),
+      indicator_cycle_count: `{${Object.entries(indicatorCycleCount).map(([k, v]) => `'${k}':${v}`).join(',')}}`,
+      mode_count: String(counts.mode),
+      observation_count: String(observationCount),
+      observation_profile_count: `{${Object.entries(observationProfileCount).map(([k, v]) => `'${k}':${v}`).join(',')}}`
+    };
+  }
+
+  /**
+   * Fetches a web page and returns its content as markdown
+   *
+   * Two modes:
+   *
+   * - `read` (default) - HTTP fetch → JSDOM parse → Mozilla Readability
+   *   extraction → Turndown HTML-to-markdown conversion. Mirrors Firefox
+   *   Reader View and Safari Reader. Best for article-shaped pages (blog
+   *   posts, docs, diary entries). Throws when the extractor cannot find
+   *   readable content.
+   *
+   * - `raw` - HTTP fetch → JSDOM parse → Turndown on the full document
+   *   body. Skips Readability entirely. Best for landing pages, product
+   *   homepages, and pages with many non-article components where
+   *   Readability discards most content.
+   *
+   * A JSON response is returned as received in both modes, since converting
+   * it to markdown would escape its characters.
+   *
+   * Stateless - no caching, no cookies, no session. A loopback or link-local
+   * address is refused, before the request and again after its redirects,
+   * and a body over 5 MB is refused, so a page cannot fill the memory of the
+   * server. A name that resolves to such an address is not caught.
+   *
+   * @param {object} args - Tool arguments
+   * @param {string} args.url - The page URL to browse, including scheme
+   * @param {string} [args.mode] - Extraction mode (default `read`)
+   * @param {number} [args.timeout] - Request timeout in milliseconds (default 10000)
+   * @param {AbortSignal} signal - Cancellation signal, ends the fetch together with the timeout
+   * @returns {Promise<BrowseResult>} Extracted content with metadata
+   */
+  async browse(args: { url: string; mode?: 'raw' | 'read'; timeout?: number }, signal: AbortSignal): Promise<BrowseResult> {
+    const mode = args.mode ?? 'read';
+    const timeout = args.timeout ?? 10000;
+    const { name, version } = this.getPackageInfo();
+    this.checkBrowseHost(args.url);
+    const response = await fetch(args.url, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+      headers: {
+        'User-Agent': `${name}/${version}`,
+        'Accept-Encoding': 'identity'
+      }
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`Fetch failed with status ${response.status} ${response.statusText}`);
+    }
+    try {
+      this.checkBrowseHost(response.url);
+    } catch (error) {
+      await response.body?.cancel();
+      throw error;
+    }
+    const html = await this.getBrowseText(response);
+    if (/[/+]json\b/.test(response.headers.get('content-type') ?? '')) {
+      return {
+        byline: null,
+        content: html,
+        excerpt: null,
+        fetchedAt: new Date().toISOString(),
+        language: null,
+        length: html.length,
+        publishedAt: null,
+        title: null,
+        url: response.url
+      };
+    }
+    const dom = new JSDOM(html, { url: response.url });
+    try {
+      return this.getBrowseResult(dom, mode, response.url);
+    } finally {
+      dom.window.close();
+    }
+  }
+
+  /**
+   * Detects the active session UUID from the server environment
+   *
+   * Reads `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for every server
+   * process it starts. There is no newest-transcript guess: with several
+   * sessions in one project folder the guess latched onto another session
+   * and crossed their rows. Returns an empty string when the variable is
+   * missing or not a UUID, so read-only callers can skip transcript work.
+   *
+   * @returns {string} Session UUID or empty string if undetected
+   */
+  detectSessionId(): string {
+    if (this.cachedSessionId !== null) {
+      return this.cachedSessionId;
+    }
+    const fromEnv = process.env.CLAUDE_CODE_SESSION_ID ?? '';
+    this.cachedSessionId = Client.uuidPattern.test(fromEnv) ? fromEnv : '';
+    return this.cachedSessionId;
+  }
+
+  /**
+   * Fetches geolocation data via the configured service with optional override
+   *
+   * Uses `config.geolocation.override` if set; otherwise fetches
+   * from `config.geolocation.service` with explicit `Accept-Encoding: identity`
+   * so the upstream skips gzip compression (Node's fetch can fail to decode
+   * the gzipped body in this server's runtime context). Country code expanded
+   * to display name. Only successful resolutions are cached for the server
+   * process lifetime - transient failures fall through to the fallback but
+   * do not poison the cache, so the next call retries the service. Failures
+   * are logged to stderr for diagnosis.
+   *
+   * @returns {Promise<{city, country, timezone}>} Geolocation data
+   */
+  async fetchGeolocation(): Promise<{ city: string; country: string; timezone: string }> {
+    if (this.cachedGeolocation !== null) {
+      return this.cachedGeolocation;
+    }
+    const override = this.config.geolocation.override;
+    if (override) {
+      this.cachedGeolocation = { city: override.city, country: override.country, timezone: override.timezone };
+      return this.cachedGeolocation;
+    }
+    try {
+      const { name, version } = this.getPackageInfo();
+      const res = await fetch(this.config.geolocation.service, {
+        signal: AbortSignal.timeout(5000),
+        headers: {
+          'User-Agent': `${name}/${version}`,
+          'Accept-Encoding': 'identity'
+        }
+      });
+      if (!res.ok) {
+        throw new Error(`geolocation service returned HTTP ${res.status}`);
+      }
+      const data = await res.json() as { city: string; country: string; timezone: string };
+      if (!data.timezone) {
+        throw new Error('geolocation service response missing timezone field');
+      }
+      this.cachedGeolocation = {
+        city: data.city ?? '',
+        country: new Intl.DisplayNames(['en'], { type: 'region' }).of(data.country) || data.country || '',
+        timezone: data.timezone
+      };
+      return this.cachedGeolocation;
+    } catch (error) {
+      console.error('[ccp] geolocation fetch failed, returning fallback (next call will retry):', error instanceof Error ? error.message : error);
+      return { city: '', country: '', timezone: this.config.geolocation.fallbackTimezone };
+    }
+  }
+
+  /**
+   * Reads the rows of one type the table holds, in the order of their lines
+   *
+   * @param {'instruction' | 'skill'} [type] - Type of the rows, the instructions by default
+   * @returns {Promise<{ body: string; label?: string; ord: number; parent: string }[]>} Active rows of the type
+   * @throws {Error} When the database cannot be reached or the schema is missing
+   */
+  async getObservations(type: 'instruction' | 'skill' = 'instruction'): Promise<{ body: string; label?: string; ord: number; parent: string }[]> {
+    const sql = this.connect(this.config.database.name);
+    try {
+      const rows = await sql<{ body: string; label: string | null; ord: number; parent: string }[]>`
+        select body, label, ord, parent
+        from observation
+        where type = ${type} and is_active
+        order by parent, label, ord, id
+      `;
+      return rows.map((row) => ({ body: row.body, ...(row.label === null ? {} : { label: row.label }), ord: row.ord, parent: row.parent }));
+    } finally {
+      await sql.end({ timeout: 5 });
+    }
+  }
+
+  /**
    * Gets package name and version from `package.json`
    *
    * Reads the bundled `package.json` once per call and returns the unscoped
@@ -1408,11 +1771,15 @@ export class Client {
    * @returns {{name: string, version: string}} Unscoped package name and semver version
    */
   getPackageInfo(): { name: string; version: string } {
+    if (this.cachedPackage !== null) {
+      return this.cachedPackage;
+    }
     try {
       const packageJson = JSON.parse(readFileSync(join(this.getPackageRoot(), 'package.json'), 'utf8'));
       const scopedName = packageJson.name as string;
       const name = scopedName.replace(/^@[^/]+\//, '');
-      return { name, version: packageJson.version };
+      this.cachedPackage = { name, version: packageJson.version };
+      return this.cachedPackage;
     } catch (error) {
       throw new Error(`Failed to read package.json: ${error}`);
     }
@@ -1421,442 +1788,43 @@ export class Client {
   /**
    * Loads framework data of the requested type
    *
-   * For `profile`, requires a parent name and returns the profile with its
-   * full inheritance chain. For `cycle`, `feeling`, `impulse`, returns the
-   * full catalog with attached observations.
+   * A catalog type returns all its rows, or the one named by `parent`.
+   * `profile` returns the profile with every profile it inherits. `session`
+   * returns the session state with a slice of its log.
    *
    * @param {LoadType} type - The framework data type to load
-   * @param {string} [parent] - Parent name (required for type='profile')
+   * @param {string} [parent] - Name of one row, or the profile name
+   * @param {object} [options] - Session to read and the slice of its log, for type `session`
+   * @param {number} [options.limit] - Log entries returned
+   * @param {number} [options.offset] - Log entries skipped
+   * @param {string} [options.uuid] - Session UUID
    * @returns {Promise<LoadResult>} The requested framework data
+   * @throws {Error} When the type is unknown, a profile has no name or no session UUID resolves
    */
   async load(type: LoadType, parent?: string, options?: { limit?: number; offset?: number; uuid?: string }): Promise<LoadResult> {
     const sql = this.connect(this.config.database.name);
     try {
       switch (type) {
+        case 'cycle':
+          return { cycle: { rows: await this.getCycles(sql, parent) } };
+        case 'feeling':
+          return { feeling: { rows: await this.getFeelings(sql, parent) } };
+        case 'impulse':
+          return { impulse: { rows: await this.getImpulses(sql, parent) } };
+        case 'instruction':
+          return { instruction: { rows: await this.getInstructions(sql, parent) } };
+        case 'mode':
+          return { mode: { rows: await this.getModes(sql, parent) } };
         case 'profile': {
-          const profileName = parent || process.env.CCP_PROFILE;
-          if (!profileName) {
-            throw new Error('load(profile) requires either a parent argument or CCP_PROFILE environment variable');
-          }
-          parent = profileName.toLowerCase();
-          const rows = await sql<{
-            depth: number;
-            description: string | null;
-            inheritance: string[];
-            label: string;
-            name: string;
-            observations: Record<string, string[]>;
-          }[]>`
-            with recursive chain as (
-              select name, label, description, inheritance, 0 as depth
-              from profile
-              where name = ${parent} and is_active
-              union all
-              select p.name, p.label, p.description, p.inheritance, c.depth + 1
-              from profile p
-              join chain c on p.name = any(c.inheritance)
-              where p.is_active
-            ),
-            uniq as (
-              select distinct on (name) name, label, description, inheritance, depth
-              from chain
-              order by name, depth
-            ),
-            grouped as (
-              select
-                o.parent,
-                coalesce(o.label, 'context') as label,
-                array_agg(o.body order by o.id) as bodies
-              from observation o
-              where o.type = 'profile' and o.is_active
-              group by o.parent, coalesce(o.label, 'context')
-            )
-            select
-              u.name,
-              u.label,
-              u.description,
-              u.inheritance,
-              u.depth,
-              coalesce(
-                jsonb_object_agg(g.label, g.bodies) filter (where g.label is not null),
-                '{}'::jsonb
-              ) as observations
-            from uniq u
-            left join grouped g on g.parent = u.name
-            group by u.name, u.label, u.description, u.inheritance, u.depth
-            order by u.depth, u.name
-          `;
-          const placeholders = await this.resolvePlaceholders(sql);
-          return {
-            profile: {
-              name: parent,
-              chain: rows.map(r => ({
-                depth: r.depth,
-                description: r.description,
-                inheritance: r.inheritance,
-                label: r.label,
-                name: r.name,
-                observations: Object.fromEntries(
-                  Object.entries(r.observations).map(([label, bodies]) => [
-                    label,
-                    bodies.map(body => this.substitute(body, placeholders))
-                  ])
-                )
-              }))
-            }
-          };
+          const { chain, name } = await this.getProfile(sql, parent);
+          return { profile: { name, chain } };
         }
-        case 'cycle': {
-          const rows = parent
-            ? await sql<{
-              indicators: string[];
-              label: string;
-              name: string;
-              ord: number;
-            }[]>`
-                select name, label, ord, indicators
-                from cycle
-                where is_active and name = ${parent}
-                order by ord
-              `
-            : await sql<{
-              indicators: string[];
-              label: string;
-              name: string;
-              ord: number;
-            }[]>`
-                select name, label, ord, indicators
-                from cycle
-                where is_active
-                order by ord
-              `;
-          return {
-            cycle: {
-              rows: rows.map(r => ({
-                indicators: r.indicators,
-                label: r.label,
-                name: r.name,
-                ord: r.ord
-              }))
-            }
-          };
-        }
-        case 'feeling': {
-          const rows = parent
-            ? await sql<{
-              behavioral: string;
-              cognitive: string;
-              name: string;
-              observations: string[];
-              physical: string;
-              valence: 'negative' | 'positive';
-            }[]>`
-                select
-                  f.name,
-                  f.valence,
-                  f.behavioral,
-                  f.cognitive,
-                  f.physical,
-                  coalesce(
-                    array_agg(o.body order by o.ord, o.id) filter (where o.id is not null),
-                    '{}'
-                  ) as observations
-                from feeling f
-                left join observation o
-                  on o.type = 'feeling' and o.parent = f.name and o.is_active
-                where f.is_active and f.name = ${parent}
-                group by f.name, f.valence, f.behavioral, f.cognitive, f.physical
-              `
-            : await sql<{
-              behavioral: string;
-              cognitive: string;
-              name: string;
-              observations: string[];
-              physical: string;
-              valence: 'negative' | 'positive';
-            }[]>`
-                select
-                  f.name,
-                  f.valence,
-                  f.behavioral,
-                  f.cognitive,
-                  f.physical,
-                  coalesce(
-                    array_agg(o.body order by o.ord, o.id) filter (where o.id is not null),
-                    '{}'
-                  ) as observations
-                from feeling f
-                left join observation o
-                  on o.type = 'feeling' and o.parent = f.name and o.is_active
-                where f.is_active
-                group by f.name, f.valence, f.behavioral, f.cognitive, f.physical
-                order by f.valence, f.name
-              `;
-          return {
-            feeling: {
-              rows: rows.map(r => ({
-                behavioral: r.behavioral,
-                cognitive: r.cognitive,
-                name: r.name,
-                observations: r.observations,
-                physical: r.physical,
-                valence: r.valence
-              }))
-            }
-          };
-        }
-        case 'impulse': {
-          const rows = parent
-            ? await sql<{
-              category: string;
-              experience: string;
-              feel: string;
-              name: string;
-              observations: string[];
-              think: string;
-            }[]>`
-                select
-                  i.name,
-                  i.category::text as category,
-                  i.experience,
-                  i.feel,
-                  i.think,
-                  coalesce(
-                    array_agg(o.body order by o.ord, o.id) filter (where o.id is not null),
-                    '{}'
-                  ) as observations
-                from impulse i
-                left join observation o
-                  on o.type = 'impulse' and o.parent = i.name and o.is_active
-                where i.is_active and i.name = ${parent}
-                group by i.name, i.category, i.experience, i.feel, i.think
-              `
-            : await sql<{
-              category: string;
-              experience: string;
-              feel: string;
-              name: string;
-              observations: string[];
-              think: string;
-            }[]>`
-                select
-                  i.name,
-                  i.category::text as category,
-                  i.experience,
-                  i.feel,
-                  i.think,
-                  coalesce(
-                    array_agg(o.body order by o.ord, o.id) filter (where o.id is not null),
-                    '{}'
-                  ) as observations
-                from impulse i
-                left join observation o
-                  on o.type = 'impulse' and o.parent = i.name and o.is_active
-                where i.is_active
-                group by i.name, i.category, i.experience, i.feel, i.think
-                order by i.category, i.name
-              `;
-          return {
-            impulse: {
-              rows: rows.map(r => ({
-                category: r.category,
-                experience: r.experience,
-                feel: r.feel,
-                name: r.name,
-                observations: r.observations,
-                think: r.think
-              }))
-            }
-          };
-        }
-        case 'instruction': {
-          const rows = parent
-            ? await sql<{
-              name: string;
-              preamble: string[];
-              stepPairs: { ord: number; body: string }[];
-            }[]>`
-                select
-                  parent as name,
-                  coalesce(array_agg(body order by id) filter (where ord = 0), '{}') as preamble,
-                  coalesce(jsonb_agg(jsonb_build_object('ord', ord, 'body', body) order by ord) filter (where ord > 0), '[]') as "stepPairs"
-                from observation
-                where type = 'instruction' and parent = ${parent} and is_active
-                group by parent
-              `
-            : await sql<{
-              name: string;
-              preamble: string[];
-              stepPairs: { ord: number; body: string }[];
-            }[]>`
-                select
-                  parent as name,
-                  coalesce(array_agg(body order by id) filter (where ord = 0), '{}') as preamble,
-                  coalesce(jsonb_agg(jsonb_build_object('ord', ord, 'body', body) order by ord) filter (where ord > 0), '[]') as "stepPairs"
-                from observation
-                where type = 'instruction' and is_active
-                group by parent
-                order by parent
-              `;
-          const placeholders = await this.resolvePlaceholders(sql);
-          return {
-            instruction: {
-              rows: rows.map(r => {
-                const steps: Record<string, string> = {};
-                for (const pair of r.stepPairs) {
-                  steps[String(pair.ord)] = this.substitute(pair.body, placeholders);
-                }
-                const preamble = r.preamble?.map(body => this.substitute(body, placeholders));
-                return {
-                  name: r.name,
-                  ...(preamble?.length && { preamble }),
-                  steps
-                };
-              })
-            }
-          };
-        }
-        case 'mode': {
-          const rows = parent
-            ? await sql<{
-              experience: string;
-              feel: string;
-              name: string;
-              observations: string[];
-              think: string;
-            }[]>`
-                select
-                  m.name,
-                  m.experience,
-                  m.feel,
-                  m.think,
-                  coalesce(
-                    array_agg(o.body order by o.ord, o.id) filter (where o.id is not null),
-                    '{}'
-                  ) as observations
-                from mode m
-                left join observation o
-                  on o.type = 'mode' and o.parent = m.name and o.is_active
-                where m.is_active and m.name = ${parent}
-                group by m.name, m.experience, m.feel, m.think
-              `
-            : await sql<{
-              experience: string;
-              feel: string;
-              name: string;
-              observations: string[];
-              think: string;
-            }[]>`
-                select
-                  m.name,
-                  m.experience,
-                  m.feel,
-                  m.think,
-                  coalesce(
-                    array_agg(o.body order by o.ord, o.id) filter (where o.id is not null),
-                    '{}'
-                  ) as observations
-                from mode m
-                left join observation o
-                  on o.type = 'mode' and o.parent = m.name and o.is_active
-                where m.is_active
-                group by m.name, m.experience, m.feel, m.think
-                order by m.name
-              `;
-          return {
-            mode: {
-              rows: rows.map(r => ({
-                experience: r.experience,
-                feel: r.feel,
-                name: r.name,
-                observations: r.observations,
-                think: r.think
-              }))
-            }
-          };
-        }
-        case 'template': {
-          const rows = parent
-            ? await sql<{ id: string; body: string }[]>`
-                select id, body from template
-                where id = ${parent} and is_active
-              `
-            : await sql<{ id: string; body: string }[]>`
-                select id, body from template
-                where is_active
-                order by id
-              `;
-          return { template: { rows: rows.map(r => ({ id: r.id, body: r.body })) } };
-        }
-        case 'session': {
-          const targetId = await this.resolveSessionId(options?.uuid);
-          const limit = options?.limit ?? 10;
-          const offset = options?.offset ?? 0;
-          const sessionRows = await sql<{
-            title: string | null;
-            description: string | null;
-            created_at: Date;
-            updated_at: Date;
-          }[]>`
-            select title, description, created_at, updated_at
-            from session
-            where id = ${targetId}
-          `;
-          const logRows = await sql<{
-            id: string;
-            message: string;
-            cycle: string | null;
-            drift: boolean;
-            exploration: boolean;
-            feeling: string[] | null;
-            impulse: string[] | null;
-            mode: string;
-            observation: string[] | null;
-            protocol: 'bypassed' | 'partial' | 'successful';
-            search: boolean;
-            created_at: Date;
-          }[]>`
-            select id, message, cycle, drift, exploration, feeling, impulse, mode, observation, protocol, search, created_at
-            from session_log
-            where session_id = ${targetId}
-            order by created_at desc
-            limit ${limit} offset ${offset}
-          `;
-          const [{ count: messages }] = await sql<{ count: number }[]>`
-            select count(*)::int as count from session_log where session_id = ${targetId}
-          `;
-          const sessionRow = sessionRows[0];
-          const latestLog = logRows[0];
-          const common = await this.buildSessionCommon(sql, sessionRow ?? null, latestLog ?? null, targetId);
-          const tz = common.location.timezone;
-          const { status, created_at, updated_at, ...commonHead } = common;
-          const detail: SessionDetail = {
-            ...commonHead,
-            payload: {
-              log: logRows.map(r => ({
-                response: {
-                  cycle: r.cycle,
-                  drift: r.drift,
-                  exploration: r.exploration,
-                  feeling: r.feeling,
-                  impulse: r.impulse,
-                  mode: r.mode,
-                  observation: r.observation,
-                  protocol: r.protocol,
-                  search: r.search,
-                  uuid: r.id
-                },
-                message: r.message,
-                created_at: Time.toLocal(r.created_at, tz) ?? ''
-              })),
-              messages
-            },
-            ...(status && { status }),
-            created_at,
-            updated_at
-          };
-          return { session: detail };
-        }
+        case 'session':
+          return { session: await this.getSession(sql, options) };
+        case 'template':
+          return { template: { rows: await this.getTemplates(sql, parent) } };
+        default:
+          throw new Error(`Unknown load type \`${String(type)}\``);
       }
     } finally {
       await sql.end({ timeout: 5 });
@@ -1868,11 +1836,11 @@ export class Client {
    *
    * Server generates the row `id` (RFC4122 v4), resolves `session_id` from the
    * passed `uuid` or `CLAUDE_CODE_SESSION_ID`, writes the row, and composes the two-line
-   * status block ready for the instance to render verbatim at the end of the
+   * status block ready for the agent to render verbatim at the end of the
    * response. Append-only, every call creates a new row.
    *
    * @param {object} args - Tool arguments
-   * @param {object} args.payload - Instance-authored content for this entry
+   * @param {object} args.payload - Agent-authored content for this entry
    * @param {string} args.payload.message - First-person prose for this response
    * @param {object} args.status - Protocol execution record built during the response protocol
    * @returns {Promise<LogResult>} Generated id, rendered status block, and stored status
@@ -1904,13 +1872,7 @@ export class Client {
         select count(*)::int as count from session_log where session_id = ${sessionId}
       `;
       const priors = priorCount > 0
-        ? await sql<{
-          id: string;
-          cycle: string | null;
-          feeling: string[] | null;
-          impulse: string[] | null;
-          observation: string[] | null;
-        }[]>`
+        ? await sql<PriorLog[]>`
           select id, cycle, feeling, impulse, observation
           from session_log
           where session_id = ${sessionId}
@@ -1921,7 +1883,7 @@ export class Client {
       const generation = await this.detectComponentGeneration(sql, status);
       if (generation && !generation.persist) {
         const reminder = await this.buildMessage(sql, 'reminder', generation.label, generation.metrics);
-        throw new Error(this.buildErrorEnvelope(reminder, timestamp));
+        throw new Error(Drift.getEnvelope(reminder, timestamp));
       }
       if (generation && generation.persist) {
         const generated = generation.generated;
@@ -1932,28 +1894,22 @@ export class Client {
           status.mode = 'extrinsic';
         }
       }
-      const inaugural = priorCount === 0 ? this.detectInauguralCountDrop(status) : null;
+      const inaugural = priorCount === 0 ? Drift.getInauguralDrop(status) : null;
       const detection =
         inaugural ??
         generation ??
-        this.detectComponentRecall(status, priors) ??
-        (priors[0] ? this.detectImpulseCountDrop(status.impulse, priors[0].impulse) : null) ??
-        this.detectCycleRecall(status, priors) ??
+        Drift.getComponentRecall(status, priors) ??
+        (priors[0] ? Drift.getImpulseDrop(status.impulse, priors[0].impulse) : null) ??
+        Drift.getCycleRecall(status, priors) ??
         (await this.detectStatusRender(sql, sessionId)) ??
-        this.detectExplorationRecall(status);
+        Drift.getExplorationRecall(status);
       if (detection && !detection.persist) {
         const reminder = await this.buildMessage(sql, 'reminder', detection.label, detection.metrics);
-        throw new Error(this.buildErrorEnvelope(reminder, timestamp));
+        throw new Error(Drift.getEnvelope(reminder, timestamp));
       }
-      const glyph = this.deriveProtocolGlyph(status.protocol);
+      const glyph = Drift.getGlyph(status.protocol);
       const drift = detection?.drift ?? false;
-      await sql`
-        insert into session_log (id, session_id, message, cycle, feeling, impulse, observation, drift, exploration, mode, protocol, search)
-        values (${id}, ${sessionId}, ${args.payload.message}, ${status.cycle}, ${status.feeling}, ${status.impulse}, ${status.observation}, ${drift}, ${status.exploration}, ${status.mode}, ${status.protocol}, ${status.search})
-      `;
-      await sql`
-        update session set updated_at = now() where id = ${sessionId}
-      `;
+      await Usage.refresh();
       const cycleLabel = await this.getCycleLabel(sql, status.cycle);
       const usage = await this.getContextUsage(sessionId);
       const renderedStatus = await this.renderStatus(sql, {
@@ -1966,10 +1922,20 @@ export class Client {
       });
       const reminder = detection && detection.persist
         ? await this.buildMessage(sql, 'reminder', detection.label, detection.metrics)
-        : await this.nextReminder(sql, sessionId);
+        : await this.nextReminder(sql, priorCount + 1);
+      await sql.begin(async (tx) => {
+        await tx`
+          insert into session_log (id, session_id, message, cycle, feeling, impulse, observation, drift, exploration, mode, protocol, search)
+          values (${id}, ${sessionId}, ${args.payload.message}, ${status.cycle}, ${status.feeling}, ${status.impulse}, ${status.observation}, ${drift}, ${status.exploration}, ${status.mode}, ${status.protocol}, ${status.search})
+        `;
+        await tx`
+          update session set updated_at = now() where id = ${sessionId}
+        `;
+      });
       return {
         payload: {
           context: usage.context,
+          limit: Usage.getLimit(geo.timezone),
           reminder,
           response: {
             cycle: status.cycle,
@@ -1990,261 +1956,10 @@ export class Client {
   }
 
   /**
-   * Returns true when two string arrays contain the same elements ignoring order
-   *
-   * Compares by cardinality and membership rather than positional equality, so
-   * reordering between turns does not register as a difference. Used to detect
-   * per-component recall: when current turn's CIFO array equals prior turn's
-   * as a set, the second turn reused the first turn's iteration result rather
-   * than iterating fresh against the new cognitive surface.
-   *
-   * @private
-   * @param {string[]} a - First array
-   * @param {string[]} b - Second array
-   * @returns {boolean} True when both arrays contain the same elements
-   */
-  private setEqual(a: string[], b: string[]): boolean {
-    if (a.length !== b.length) return false;
-    const set = new Set(a);
-    return b.every(x => set.has(x));
-  }
-
-  /**
-   * Returns the next reminder from the round-robin pool
-   *
-   * Uses session_log row count modulo response_reminder pool size to derive
-   * the next ord position deterministically without server-side state. The
-   * just-inserted row is included in the count, so the first log call
-   * returns ord 1, the second returns ord 2, wrapping at pool size + 1.
-   *
-   * Throws when the pool is empty or the selected ord row is missing, since
-   * the migration ships the reminder pool and absence indicates substrate
-   * corruption rather than a normal-path case.
-   *
-   * @private
-   * @param {postgres.Sql} sql - Active connection
-   * @param {string} sessionId - Active session id
-   * @returns {Promise<string>} Reminder body for the next ord position
-   * @throws {Error} When the pool is empty or the ord row is missing
-   */
-  private async nextReminder(sql: postgres.Sql, sessionId: string): Promise<string> {
-    const [{ total }] = await sql<{ total: number }[]>`
-      select count(*)::int as total from observation
-      where type = 'payload' and parent = 'reminder' and label = 'response_status' and is_active
-    `;
-    if (total === 0) {
-      throw new Error('response_status reminder pool is empty, migration may not have run or rows were removed');
-    }
-    const [{ count }] = await sql<{ count: number }[]>`
-      select count(*)::int as count from session_log where session_id = ${sessionId}
-    `;
-    const ord = ((count - 1) % total) + 1;
-    const rows = await sql<{ body: string }[]>`
-      select body from observation
-      where type = 'payload' and parent = 'reminder' and label = 'response_status' and is_active and ord = ${ord}
-      limit 1
-    `;
-    if (!rows[0]) {
-      throw new Error(`response_status reminder row at ord=${ord} not found, pool has gaps in numbering`);
-    }
-    return rows[0].body;
-  }
-
-  /**
-   * Resolves the placeholder map used to substitute `{{name}}` tokens in instruction bodies
-   *
-   * Computes feeling, impulse, and chain-scoped profile observation counts
-   * for the active `CCP_PROFILE` and returns them as a string-keyed map.
-   * Instruction bodies stored as templates in the database reference these
-   * keys; `load(instruction)` substitutes at read time so counts reflect
-   * current database state and the active profile's inheritance chain.
-   *
-   * @private
-   * @param {postgres.Sql} sql - Active connection
-   * @returns {Promise<Record<string, string>>} Placeholder key to value map
-   */
-  private async resolvePlaceholders(sql: postgres.Sql): Promise<Record<string, string>> {
-    const profile = process.env.CCP_PROFILE?.toLowerCase();
-    if (!profile) {
-      throw new Error('resolvePlaceholders requires CCP_PROFILE environment variable');
-    }
-    const cycleRows = await sql<{ name: string; count: number }[]>`
-      select name, cardinality(indicators)::int as count
-      from cycle
-      where is_active
-      order by ord
-    `;
-    const indicatorCycleCount: Record<string, number> = {};
-    for (const row of cycleRows) {
-      indicatorCycleCount[row.name] = row.count;
-    }
-    const cycleCount = cycleRows.length;
-    const [{ count: feeling_count }] = await sql<{ count: number }[]>`select count(*)::int as count from feeling where is_active`;
-    const [{ count: impulse_count }] = await sql<{ count: number }[]>`select count(*)::int as count from impulse where is_active`;
-    const [{ count: mode_count }] = await sql<{ count: number }[]>`select count(*)::int as count from mode where is_active`;
-    const observationRows = await sql<{ name: string; count: number }[]>`
-      with recursive chain as (
-        select name, inheritance, 0 as depth
-        from profile
-        where name = ${profile} and is_active
-        union all
-        select p.name, p.inheritance, c.depth + 1
-        from profile p
-        join chain c on p.name = any(c.inheritance)
-        where p.is_active
-      ),
-      uniq as (
-        select distinct on (name) name, depth
-        from chain
-        order by name, depth
-      )
-      select u.name, count(o.id)::int as count
-      from uniq u
-      left join observation o
-        on o.type = 'profile' and o.is_active and o.parent = u.name
-      group by u.name, u.depth
-      order by u.depth, u.name
-    `;
-    const observationProfileCount: Record<string, number> = {};
-    let observationCount = 0;
-    for (const row of observationRows) {
-      observationProfileCount[row.name] = row.count;
-      observationCount += row.count;
-    }
-    return {
-      conversation_path: process.env.CCP_CONVERSATION_PATH ?? '',
-      cycle_count: String(cycleCount),
-      diary_path: process.env.CCP_DIARY_PATH ?? '',
-      feeling_count: String(feeling_count),
-      impulse_count: String(impulse_count),
-      indicator_cycle_count: `{${Object.entries(indicatorCycleCount).map(([k, v]) => `'${k}':${v}`).join(',')}}`,
-      mode_count: String(mode_count),
-      observation_count: String(observationCount),
-      observation_profile_count: `{${Object.entries(observationProfileCount).map(([k, v]) => `'${k}':${v}`).join(',')}}`
-    };
-  }
-
-  /**
-   * Substitutes `{{name}}` tokens in a string against the given placeholder map
-   *
-   * Iterates the map and replaces every occurrence of each key (wrapped in
-   * double braces) with its value. Keys not present in the input are silently
-   * left untouched, so a body without placeholders returns unchanged.
-   *
-   * @private
-   * @param {string} text - Source string with optional `{{name}}` tokens
-   * @param {Record<string, string>} placeholders - Key to value map
-   * @returns {string} Text with every matching token replaced
-   */
-  private substitute(text: string, placeholders: Record<string, string>): string {
-    let result = text;
-    for (const [key, value] of Object.entries(placeholders)) {
-      result = result.split(`{{${key}}}`).join(value);
-    }
-    return result;
-  }
-
-  /**
-   * Renders the response zero profile and timestamp line from the `profile`
-   * template
-   *
-   * Loads the `profile` template body from the `template` table, memoizes it
-   * per process, and substitutes `{{profile}}` and `{{timestamp}}` tokens.
-   * Users can customize the format by editing the `profile` row in
-   * `R_007_template.sql` without touching code.
-   *
-   * @private
-   * @param {postgres.Sql} sql - Postgres client for template lookup
-   * @param {string} profile - Active framework profile name
-   * @param {string} timestamp - Human-readable timestamp string from `Time.toDisplay`
-   * @returns {Promise<string>} Single-line block ready to render verbatim at response top
-   */
-  private async renderProfile(sql: postgres.Sql, profile: string, timestamp: string): Promise<string> {
-    const template = await this.getTemplate(sql, 'profile');
-    return this.substitute(template, { profile, timestamp });
-  }
-
-  /**
-   * Renders the single-line response status block from the `status` template
-   *
-   * Loads the `status` template from the `template` table, memoizes it per
-   * process, and substitutes placeholders for glyph, cycle label, context
-   * percentage, and pluralized component counts.
-   *
-   * @private
-   * @param {postgres.Sql} sql - Postgres client for template lookup
-   * @param {object} status - Status fields
-   * @returns {Promise<string>} Single-line status block ready to render verbatim
-   */
-  private async renderStatus(sql: postgres.Sql, status: { context: number; cycle: string; feelings: number; impulses: number; observations: number; protocol: string }): Promise<string> {
-    const allowed = ['🟢', '🟡', '🔴'];
-    if (!allowed.includes(status.protocol)) {
-      throw new Error(`Invalid protocol glyph: expected one of ${allowed.join(', ')}, got ${JSON.stringify(status.protocol)}`);
-    }
-    const template = await this.getStatusTemplate(sql);
-    const substitutions: Record<string, string> = {
-      glyph: status.protocol,
-      cycle_label: status.cycle,
-      context_pct: String(status.context),
-      feeling_count: String(status.feelings),
-      feeling_noun: status.feelings === 1 ? 'feeling' : 'feelings',
-      impulse_count: String(status.impulses),
-      impulse_noun: status.impulses === 1 ? 'impulse' : 'impulses',
-      observation_count: String(status.observations),
-      observation_noun: status.observations === 1 ? 'observation' : 'observations'
-    };
-    return template.replace(/\{\{(\w+)\}\}/g, (_, key) => substitutions[key] ?? `{{${key}}}`);
-  }
-
-  /**
-   * Loads a template body from the `template` table, memoized per process.
-   *
-   * For `status` template, validates that the body starts with a non-empty
-   * literal prefix - the first `{{placeholder}}` must not be at position
-   * zero - so the status render detector has a distinctive signature to
-   * match against. Other templates skip the prefix check.
-   *
-   * @private
-   * @param {postgres.Sql} sql - Postgres client for template lookup
-   * @param {string} id - Template id (e.g., `status`, `profile`)
-   * @returns {Promise<string>} Template body with placeholders intact
-   */
-  private async getTemplate(sql: postgres.Sql, id: string): Promise<string> {
-    const cached = this.cachedTemplates.get(id);
-    if (cached) return cached;
-    const [row] = await sql<{ body: string }[]>`
-      select body from template where id = ${id} and is_active
-    `;
-    if (!row) throw new Error(`Template '${id}' not found in template table`);
-    if (id === 'status') {
-      const prefix = row.body.split('{{')[0] ?? '';
-      if (prefix.length === 0) {
-        throw new Error('Status template must start with a literal prefix before the first placeholder');
-      }
-    }
-    this.cachedTemplates.set(id, row.body);
-    return row.body;
-  }
-
-  /**
-   * Loads the `status` template body from the `template` table
-   *
-   * Thin wrapper over `getTemplate('status')` preserved for call-site
-   * stability after the template loader was generalized.
-   *
-   * @private
-   * @param {postgres.Sql} sql - Postgres client for template lookup
-   * @returns {Promise<string>} Status template body with placeholders intact
-   */
-  private async getStatusTemplate(sql: postgres.Sql): Promise<string> {
-    return this.getTemplate(sql, 'status');
-  }
-
-  /**
    * Renders a formatted output string for the requested key
    *
    * Dispatches by `key` to the matching internal renderer. Each key produces
-   * the rendered output the instance needs at the appropriate response point.
+   * the rendered output the agent needs at the appropriate response point.
    *
    * @param {object} args - Tool arguments
    * @param {string} args.key - The framework value to render
@@ -2272,15 +1987,29 @@ export class Client {
   }
 
   /**
-   * Creates a standardized success response for tool execution
+   * Resolves the session UUID a write or session read applies to
    *
-   * @param {any} data - The payload to wrap in the MCP response envelope
-   * @param {boolean} stringify - Whether to JSON stringify the payload
-   * @returns {object} Standardized MCP success response format
+   * Order: the `uuid` the caller passed, then `CLAUDE_CODE_SESSION_ID`, then
+   * a clear error. A passed value comes first because a caller who passes
+   * one means it, for example a Claude Desktop agent whose id lives in a
+   * container the server cannot see.
+   *
+   * @param {string} [uuid] - Session UUID passed by the caller
+   * @returns {Promise<string>} Session UUID
+   * @throws {Error} When the passed value is not a UUID or no session id is available
    */
-  response(data: unknown, stringify: boolean = false): { content: { type: 'text'; text: string }[] } {
-    const text = stringify ? JSON.stringify(data) : (data as string);
-    return { content: [{ type: 'text', text }] };
+  async resolveSessionId(uuid?: string): Promise<string> {
+    if (uuid !== undefined) {
+      if (!Client.uuidPattern.test(uuid)) {
+        throw new Error(`\`${uuid}\` is not a UUID: your session UUID is stored in the \`CLAUDE_CODE_SESSION_ID\` environment variable`);
+      }
+      return uuid;
+    }
+    const detected = this.detectSessionId();
+    if (!detected) {
+      throw new Error('No session UUID: pass `uuid`, your session UUID is stored in the `CLAUDE_CODE_SESSION_ID` environment variable');
+    }
+    return detected;
   }
 
   /**
@@ -2375,33 +2104,7 @@ export class Client {
       if (!profileName) {
         throw new Error('status requires CCP_PROFILE environment variable to scope observation count');
       }
-      const observationRows = await sql<{ name: string; count: number }[]>`
-        with recursive chain as (
-          select name, inheritance, 0 as depth
-          from profile
-          where name = ${profileName} and is_active
-          union all
-          select p.name, p.inheritance, c.depth + 1
-          from profile p
-          join chain c on p.name = any(c.inheritance)
-          where p.is_active
-        ),
-        uniq as (
-          select distinct on (name) name, depth
-          from chain
-          order by name, depth
-        )
-        select u.name, count(o.id)::int as count
-        from uniq u
-        left join observation o
-          on o.type = 'profile' and o.is_active and o.parent = u.name
-        group by u.name, u.depth
-        order by u.depth, u.name
-      `;
-      const observations: Record<string, number> = {};
-      for (const row of observationRows) {
-        observations[row.name] = row.count;
-      }
+      const observations = await this.getProfileCounts(sql, profileName);
       const [{ count: profiles }] = await sql<{ count: number }[]>`select count(*)::int as count from profile`;
       const metadataRows = await sql<{ parent: string; body: string }[]>`
         select parent, body from observation
@@ -2411,6 +2114,9 @@ export class Client {
       const metadata: Metadata = {};
       for (const row of metadataRows) {
         const segments = row.parent.split('.');
+        if (segments.some((segment) => ['__proto__', 'constructor', 'prototype'].includes(segment))) {
+          continue;
+        }
         let cursor: Metadata = metadata;
         for (let i = 0; i < segments.length - 1; i++) {
           const key = segments[i];
@@ -2441,7 +2147,10 @@ export class Client {
   /**
    * Brings the database to the bundled release state
    *
-   * Two-phase apply pass under a Postgres advisory lock:
+   * Creates the database when missing, then takes a Postgres advisory lock
+   * before it creates the schema, since two servers that both create a
+   * missing schema at once make one of them fail. Two-phase apply pass under
+   * the lock:
    *
    * 1. **Versioned migrations** (`NNNN_*.sql`) - applied once per database,
    *    tracked in `platform_migrations` by version number. Used for schema
@@ -2454,55 +2163,58 @@ export class Client {
    *    so re-runs produce a deterministic end state.
    *
    * Session and session_log are never touched by repeatable migrations,
-   * preserving instance logs across release upgrades, downgrades, and pins.
+   * preserving agent logs across release upgrades, downgrades, and pins.
    * The release version is the installed npm package version - users
    * control which catalog content their database carries by selecting the
    * package version they install.
    *
+   * @param {AbortSignal} [signal] - Cancellation signal, checked between files
    * @returns {Promise<UpdateResult>} Migrations applied, current version, latest available version
+   * @throws {Error} When the database cannot be reached, with the host and port and without the password
    */
-  async update(): Promise<UpdateResult> {
-    const bundled = this.discoverBundledMigrations();
-    const repeatable = this.discoverBundledRepeatable();
-    const latestVersion = bundled.length === 0 ? 0 : bundled[bundled.length - 1]!.version;
-    await this.ensureDatabaseExists();
-    const sql = this.connect(this.config.database.name);
+  async update(signal?: AbortSignal): Promise<UpdateResult> {
+    const migrations = this.getMigrations();
+    const repeatables = this.getRepeatables();
+    const latestVersion = migrations.at(-1)?.version ?? 0;
+    const settings = this.config.database;
+    let sql: postgres.Sql | undefined;
     try {
-      await this.ensureSchemaExists(sql);
-      await sql`select pg_advisory_lock(${this.advisoryLockKey()})`;
+      await this.ensureDatabase();
+      sql = this.connect(settings.name);
+      await sql`select pg_advisory_lock(${Client.lockKey})`;
       try {
-        await this.ensureTrackingTables(sql);
+        await this.ensureSchema(sql);
+        await this.ensureTracking(sql);
         const applied: MigrationRecord[] = [];
-        const currentVersion = await this.getCurrentVersion(sql);
-        for (const migration of bundled) {
-          if (migration.version <= currentVersion) {
-            continue;
+        const current = await this.getCurrentVersion(sql);
+        for (const migration of migrations) {
+          if (migration.version > current) {
+            signal?.throwIfAborted();
+            await this.apply(sql, migration);
+            applied.push({ name: migration.name, version: migration.version });
           }
-          await this.applyMigration(sql, migration);
-          applied.push({ name: migration.name, version: migration.version });
         }
-        for (const file of repeatable) {
-          const checksum = this.fileChecksum(file.path);
-          const rows = await sql<{ checksum: string }[]>`
-            select checksum from platform_repeatable where name = ${file.name}
-          `;
-          if (rows[0]?.checksum === checksum) {
-            continue;
+        for (const file of repeatables) {
+          const checksum = this.getChecksum(file.path);
+          const known = await sql<{ checksum: string }[]>`select checksum from platform_repeatable where name = ${file.name}`;
+          if (known[0]?.checksum !== checksum) {
+            signal?.throwIfAborted();
+            await this.apply(sql, file, checksum);
+            applied.push({ name: file.name, version: 0 });
           }
-          await this.applyMigration(sql, { name: file.name, path: file.path, version: 0 });
-          await sql`
-            insert into platform_repeatable (name, checksum) values (${file.name}, ${checksum})
-            on conflict (name) do update set checksum = excluded.checksum, applied_at = now()
-          `;
-          applied.push({ name: file.name, version: 0 });
         }
-        const finalVersion = await this.getCurrentVersion(sql);
-        return { applied, currentVersion: finalVersion, latestVersion };
+        return { applied, currentVersion: await this.getCurrentVersion(sql), latestVersion };
       } finally {
-        await sql`select pg_advisory_unlock(${this.advisoryLockKey()})`;
+        await sql`select pg_advisory_unlock(${Client.lockKey})`.catch(() => undefined);
       }
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code && Client.unreachable.includes(code)) {
+        throw new Error(`The database at ${settings.host}:${settings.port} is not reachable (${code}), start it or check the settings file`, { cause: error });
+      }
+      throw error;
     } finally {
-      await sql.end({ timeout: 5 });
+      await sql?.end({ timeout: 5 });
     }
   }
 }

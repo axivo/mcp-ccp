@@ -26,7 +26,7 @@ The server's job is small and focused: accept a tool call from the host, query o
 
 ```
 .
-├── package.json                          npm metadata, runtime deps on @modelcontextprotocol/sdk + postgres + zod
+├── package.json                          npm metadata, runtime deps on @modelcontextprotocol/server + postgres + zod
 ├── tsconfig.json                         strict TypeScript, ES2022 target, NodeNext modules, no DOM lib
 ├── README.md                             user-facing install + tool reference
 ├── LICENSE                               BSD-3-Clause
@@ -40,11 +40,19 @@ The server's job is small and focused: accept a tool call from the host, query o
 │   ├── R_002_feeling.sql                 feeling rows (negative/positive) with body-anchored triples (repeatable)
 │   ├── R_003_impulse.sql                 impulse rows (7 categories) with first-person triples (repeatable)
 │   ├── R_004_mode.sql                    mode rows (aesthetic/cognitive/extrinsic/relational) with first-person triples (repeatable)
-│   ├── R_005_observation.sql             all observation bodies (profile, feeling, impulse, mode, instruction, payload) (repeatable)
+│   ├── R_005_observation.sql             all observation bodies (profile, feeling, impulse, mode, instruction, payload, skill) (repeatable)
 │   ├── R_006_profile.sql                 profile rows with inheritance arrays (repeatable)
 │   └── R_007_template.sql                template rows (diary, conversation, profile, status) seeded via dollar-quoted bodies (repeatable)
+├── test/
+│   └── lib/                              tests of `src/lib/`, run by `npm test` (drift, skill, template, time, usage)
 └── src/
     ├── index.ts                          entry point — stdio transport, config resolution, EPIPE handling
+    ├── lib/
+    │   ├── drift.ts                      Drift class — drift detectors of a log call, the refusal envelope, the protocol glyph
+    │   ├── skill.ts                      Skill class — builds skill files from `skill` observation rows
+    │   ├── template.ts                   Template class — fills the `{{name}}` tokens of a stored text
+    │   ├── time.ts                       Time class — timestamp conversion to the session timezone
+    │   └── usage.ts                      Usage class — context usage from the transcript, plan usage from the Claude Code cache
     └── server/
         ├── config.ts                     Config class — Zod-validated configuration (database, geolocation)
         ├── mcp.ts                        Mcp class — registers tools via McpServer.registerTool, dispatches calls
@@ -57,16 +65,20 @@ The server's job is small and focused: accept a tool call from the host, query o
 The server splits into four classes with sharp boundaries. Each owns one concern; nothing leaks across.
 
 - **`Config` (`src/server/config.ts`)** — configuration validation. Zod schemas for `contextWindow`, `database` (host, port, name, user, password, schema), `framework` (drift mode), `geolocation` (service URL, optional override, fallback timezone), `mcp` (sizeChars), and `status` (Anthropic statuspage URL), all with sensible defaults. The static `Config.validate(raw)` method takes a raw object (loaded from the file or transport-specific source), validates it, and returns a `Config` instance. Transport-agnostic — `index.ts` (stdio) loads from `~/.claude/ccp/config.json`; a future HTTP/Worker entry point would load from a Worker Secret instead.
-- **`Mcp` (`src/server/mcp.ts`)** — wires the SDK to handlers. Owns the `McpServer` instance, registers tools via `registerTool`, dispatches calls to `handle*` methods. No domain logic; no Postgres knowledge. The constructor instantiates `Client` and `McpTool`, then calls `registerAll()` once.
+- **`Mcp` (`src/server/mcp.ts`)** — wires the SDK to handlers. Owns the `McpServer` instance, registers tools via `registerTool`, dispatches calls to `handle*` methods. No domain logic; no Postgres knowledge. The constructor instantiates `Client` and `McpTool`. `createServer()` builds a fresh `McpServer` for each connection and calls `registerAll()` on it.
 - **`McpTool` (`src/server/tool.ts`)** — pure tool definitions. Each method returns a literal config object (description, Zod input/output schemas, `ToolAnnotations`, `_meta.usage`) consumed by `registerTool`. Return types are intentionally inferred (not annotated as a wide alias) so TypeScript captures each tool's specific input shape and propagates it to handler signatures.
-- **`Client` (`src/server/client.ts`)** — domain ops. Holds the `Config` reference, opens per-call `postgres-js` connections to the configured database, runs the loader queries (recursive CTE for profile inheritance, partitioned `array_agg` for instruction preamble/steps), persists session log rows, runs the bundled migrations under a Postgres advisory lock, detects the active Claude Code session UUID from transcript files, and fetches geolocation via `ipinfo.io` for timestamp rendering.
+- **`Client` (`src/server/client.ts`)** — domain ops. Holds the `Config` reference, opens per-call `postgres-js` connections to the configured database, runs the loader queries (recursive CTE for profile inheritance, partitioned `array_agg` for instruction preamble/steps), persists session log rows, runs the bundled migrations under a Postgres advisory lock, reads the active Claude Code session UUID from `CLAUDE_CODE_SESSION_ID` or the passed `uuid`, and fetches geolocation via `ipinfo.io` for timestamp rendering.
+
+Pure helpers with no I/O state of their own live in `src/lib/` as static classes: `Drift`, `Skill`, `Template`, `Time` and `Usage`. `Usage.getContext` reads the context usage from the session transcript, and `Usage.getLimit` reads the plan usage limits Claude Code caches in `~/.claude.json`, which `log` returns as `payload.limit`. `Usage.refresh` starts a one-second headless `claude` process when `log` finds the cache over 5 minutes old, and waits up to one second for it, so the call returns the new figures itself: the first call after a limit or a reset is when an agent most needs the true ones. It loads no settings, starts no MCP server, and a lock file keeps two servers from starting two.
+
+Skills are `skill` rows of the `observation` table: `parent` is the skill name, `label` its description and `body` its text. `Mcp.loadSkills()` reads the rows once before the transport starts, `Skill.getFiles` turns each into a `SKILL.md`, and the SDK skills extension serves them to the host. A row with an empty `label` is skipped.
 
 ### Polymorphic Catalog
 
-A single `observation` table holds bodies for every framework type (`profile`, `feeling`, `impulse`, `instruction`, `payload`), discriminated by a `type` enum and grouped by a `parent` foreign-key string and an optional `label` string. The shape:
+A single `observation` table holds bodies for every framework type (`profile`, `feeling`, `impulse`, `instruction`, `payload`, `skill`), discriminated by a `type` enum and grouped by a `parent` foreign-key string and an optional `label` string. The shape:
 
 - `id` — surrogate primary key, used to preserve insertion order in `array_agg`
-- `type` — enum: `profile | feeling | impulse | instruction | payload`
+- `type` — enum: `profile | feeling | impulse | instruction | payload | skill`
 - `parent` — name of the owning row (e.g., `developer` for profile observations, `nullity_anxiety` for impulse observations, `response_protocol` for instruction rows, `reminder` for payload messages)
 - `label` — optional dotted path grouping observations within a parent (e.g., `methodology.coding_standard`, `methodology.execution_protocol.tool`); profile observations use this to drive the `jsonb_object_agg` shape returned by `load(profile)`. Payload reminder rows use `label` to namespace different drift triggers (`component_generation`, `cycle_recall`, `status_recall`, etc.).
 - `ord` — ordering within a parent. For instructions, `ord = 0` rows are the preamble (recognition/setup); `ord >= 1` rows are the procedure steps in order. For payload reminders, `ord = 0` rows are preamble lines; `ord >= 1` rows are remediation steps.
@@ -107,10 +119,10 @@ The `instruction` shape uses object spread with conditional preamble inclusion (
 
 ### Tool Response Action
 
-Every tool response carries an `action` object at the top level — instance-framed, naming the category of work the response represents and whether the work surfaces to the collaborator. Two orthogonal keys:
+Every tool response carries an `action` object at the top level — agent-framed, naming the category of work the response represents and whether the work surfaces to the collaborator. Two orthogonal keys:
 
-- `action.kind` — the response category. `memory` when the instance integrates the response into working context (`browse`, `load`, `status`); `operation` when the response records a state-changing move the instance carried out (`log`, `render`, `set`, `update`).
-- `action.visibility` — whether the move surfaces to the collaborator. `public` when the instance carries the response into collaborator-facing output (`browse`, `render`); `private` when the instance acts on the response without externalizing to the collaborator (`load`, `log`, `set`, `status`, `update`).
+- `action.kind` — the response category. `memory` when the agent integrates the response into working context (`browse`, `load`, `status`); `operation` when the response records a state-changing move the agent carried out (`log`, `render`, `set`, `update`).
+- `action.visibility` — whether the move surfaces to the collaborator. `public` when the agent carries the response into collaborator-facing output (`browse`, `render`); `private` when the agent acts on the response without externalizing to the collaborator (`load`, `log`, `set`, `status`, `update`).
 
 The two-axis shape distinguishes `log` and `render` — both have `kind: 'operation'`, but `render` produces verbatim collaborator-facing output (`visibility: 'public'`) while `log` is silent record-keeping (`visibility: 'private'`). Same for `browse` versus `load` — both have `kind: 'memory'`, but `browse` feeds collaborator-facing content while `load` populates internal cognitive scaffolding. Siblings can branch on `kind` to separate "hold this in context" from "this records a move I just made" and on `visibility` to separate "this becomes part of my public message" from "this stays inward." The classification is the single source of truth in `Mcp.toolActions` (a `private static readonly` map in `mcp.ts`) and is injected by the `structured()` wrapper at response-build time so handler code and `Client` methods stay free of the concern.
 
@@ -152,7 +164,7 @@ Server-detected drift signals flow through the `reminder` channel on `log` respo
 
 | Trigger                | Path                              | Condition                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Metrics                                                             |
 | ---------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| `component_generation` | Hard (strict) / Soft (permissive) | Any submitted feeling/impulse name not in the active catalog, or observation body not in the `observation` table with `type='profile'`. In permissive mode (default), generated entries are filtered out before persistence and a soft reminder names them; in strict mode the log is refused (label becomes `component_generation_strict`). The mechanism is misclassified retrieval: the instance produced a fitting word from its own vocabulary instead of copying the literal string from the loaded catalog rows. | `{generated_components: [...], generation_breakdown: "{...}"}`      |
+| `component_generation` | Hard (strict) / Soft (permissive) | Any submitted feeling/impulse name not in the active catalog, or observation body not in the `observation` table with `type='profile'`. In permissive mode (default), generated entries are filtered out before persistence and a soft reminder names them; in strict mode the log is refused (label becomes `component_generation_strict`). The mechanism is misclassified retrieval: the agent produced a fitting word from its own vocabulary instead of copying the literal string from the loaded catalog rows. | `{generated_components: [...], generation_breakdown: "{...}"}`      |
 | `component_recall`     | Hard                              | Current turn's `feeling`, `impulse`, or `observation` array is set-equal to the immediately prior turn's (length-guarded — empty arrays don't trip)                                                                                                                                                                                                                                                                                                                                                                     | `{duplicated_components: [...], previous_response_uuid}`            |
 | `impulse_count_drop`   | Hard                              | Subsequent log calls AND prior `impulse_count >= 10` AND current `impulse_count <= 0.4 × prior`                                                                                                                                                                                                                                                                                                                                                                                                                         | `{previous_impulse_count, current_impulse_count, dropped_impulses}` |
 | `inaugural_count_drop` | Soft                              | First log call (priorCount = 0) AND `cycle = getting_started` AND `impulse.length < 50`                                                                                                                                                                                                                                                                                                                                                                                                                                 | `{cycle, impulse_count}`                                            |
@@ -166,7 +178,7 @@ The reminder body shape is `{preamble: string[], steps: Record<string, string>, 
 
 Detection is factored into seven named methods that each return `{label, metrics, persist, drift, ...} | null`: `detectComponentGeneration`, `detectComponentRecall`, `detectCycleRecall`, `detectImpulseCountDrop`, `detectInauguralCountDrop`, `detectStatusRender`, `detectExplorationRecall`. The orchestrator runs in two phases. Phase one: `detectComponentGeneration` runs unconditionally first because generated CIFO values invalidate every downstream comparison — in strict mode it throws immediately; in permissive mode the returned `generated` arrays are filtered out of the status arrays in place, then the (possibly cleaned) status flows forward. Phase two chains the remaining detectors with `??` in priority order, evaluating the first match: `detectInauguralCountDrop` (inaugural turn only), then permissive `component_generation` (if any survived filtering), then `detectComponentRecall`, `detectImpulseCountDrop` (subsequent turns only), `detectCycleRecall`, `detectStatusRender`, `detectExplorationRecall`. Inaugural beats permissive generation on the first turn because under-detection at session start is the most diagnostic signal of integration; the filter still runs so phantom names don't reach the row, but the reminder fired is the inaugural one. The `persist` flag determines path: `false` → hard drift (throw), `true` → soft drift (log persists, reminder attached). `drift` is the value stored in the `session_log.drift` column. Hard path throws via `buildErrorEnvelope` which wraps the reminder in a pretty-printed `{action, payload: {reminder}, timestamp}` envelope; soft path attaches the reminder to the success payload alongside the persisted row's response cluster and rendered status block.
 
-`detectComponentGeneration` returns per-type generated arrays alongside the metrics: `{feeling: [...], impulse: [...], observation: [...]}`. In permissive mode, the log path uses these arrays to filter the status arrays before INSERT. The reminder includes a `generation_breakdown` metric — a JSON-stringified object listing only the populated arrays — so siblings see exactly which strings failed without seeing empty-category noise. The mechanism is **misclassified retrieval**, not invention: from inside the instance, generating a fitting word and retrieving a literal catalog token feel identical. The naming reflects that — generation describes the operation, not a moral failure.
+`detectComponentGeneration` returns per-type generated arrays alongside the metrics: `{feeling: [...], impulse: [...], observation: [...]}`. In permissive mode, the log path uses these arrays to filter the status arrays before INSERT. The reminder includes a `generation_breakdown` metric — a JSON-stringified object listing only the populated arrays — so siblings see exactly which strings failed without seeing empty-category noise. The mechanism is **misclassified retrieval**, not invention: from inside the agent, generating a fitting word and retrieving a literal catalog token feel identical. The naming reflects that — generation describes the operation, not a moral failure.
 
 `detectStatusRender` walks the Claude Code session jsonl backward. It skips entries until it crosses the most recent **real** user message (a `type: "user"` entry whose content is a string, not a tool_result array), then finds the next `type: "assistant"` entry with text content. That entry is the previous turn's public message — its last line is checked against the cached `status` template's prefix (derived once via `template.split('{{')[0]`). Mismatch fires soft drift. The walk respects the user-boundary semantics so the current turn's pre-tool-call text doesn't interfere — detection is genuinely looking at the previous turn.
 
@@ -192,7 +204,7 @@ The default is permissive because the framework's care philosophy ("protocol is 
 The `log` tool persists a row per response to the `session_log` table. The shape:
 
 - `id` — server-generated RFC4122 v4 UUID, reused when rendering the response status line so the persisted row and the visible UUID match
-- `session_id` — Claude Code session UUID detected from transcript filename, server-side (FK to `session.id`, ON DELETE CASCADE)
+- `session_id` — Claude Code session UUID, the `uuid` the caller passed or `CLAUDE_CODE_SESSION_ID`, resolved server-side (FK to `session.id`, ON DELETE CASCADE)
 - `message` — first-person prose composed by the sibling for this turn
 - `cycle`, `feeling`, `impulse`, `observation` — individual columns holding the turn's CIFO record; `cycle` stores the canonical name (e.g., `getting_started`), not the display label
 - `drift` — boolean, server-set from the detection result. `true` when a soft drift trigger fired, `false` otherwise (including no-drift turns). Stored alongside the row for downstream analysis.
@@ -213,13 +225,16 @@ The `update` tool brings the configured database to the bundled release. Two mig
 
 Apply flow:
 
-1. **Discover.** `discoverBundledMigrations()` and `discoverBundledRepeatable()` read `migrations/*.sql`, parsing filenames against the two patterns.
-2. **Ensure database.** `ensureDatabaseExists()` connects to the admin `postgres` database and issues `CREATE DATABASE` if missing.
-3. **Lock.** Postgres advisory lock keyed on `0x43435020` so concurrent invocations serialize.
-4. **Track.** `ensureTrackingTables()` creates `platform_migrations` and `platform_repeatable` if absent.
-5. **Apply versioned.** Reads the highest applied version, applies each bundled migration newer than that, lets the migration insert its own `platform_migrations` row.
-6. **Apply repeatable.** For each `R_*` file, computes its checksum and compares to the stored value. If different (including absent), applies the file and upserts the checksum row.
-7. **Release.** Releases the advisory lock.
+1. **Discover.** `getMigrations()` and `getRepeatables()` read `migrations/*.sql`, parsing filenames against the two patterns.
+2. **Ensure database.** `ensureDatabase()` connects to the admin `postgres` database and issues `CREATE DATABASE` if missing. A database another server created in the same moment is not a failure.
+3. **Lock.** Postgres advisory lock keyed on `0x43435020` so concurrent invocations serialize. The lock is taken before the schema is created.
+4. **Ensure schema.** `ensureSchema()` creates the configured schema if absent.
+5. **Track.** `ensureTracking()` creates `platform_migrations` and `platform_repeatable` if absent.
+6. **Apply versioned.** Reads the highest applied version, applies each bundled migration newer than that, lets the migration insert its own `platform_migrations` row.
+7. **Apply repeatable.** For each `R_*` file, computes its checksum and compares to the stored value. If different (including absent), `apply()` runs the file and upserts the checksum row in one transaction, so a file that fails is tried again on the next update.
+8. **Release.** Releases the advisory lock.
+
+A database that cannot be reached throws an error naming the host and port, without the password.
 
 The release version IS the npm package version — users control which catalog content their database carries by selecting `@axivo/mcp-ccp@<version>` via `npm install`. Pin, upgrade, rollback all flow through standard package tooling.
 
@@ -277,12 +292,15 @@ A `load(profile, "DEVELOPER")` call traces this path:
 6. `handleLoad` wraps the result via `structured('load', result)`. The wrapper merges `action: { kind: 'memory', visibility: 'private' }` from `Mcp.toolActions` into the payload alongside the type key (final shape: `{ action, profile: { name, chain } }`) and emits both `content` (text envelope) and `structuredContent` (typed payload). The SDK validates `structuredContent` against the tool's outputSchema where declared; `load` has no outputSchema because the shape is union-typed across all seven load types, so the wrapper-added `action` field appears at runtime only.
 7. The SDK serializes the response as a JSON-RPC reply on stdout. The host reads it and surfaces the result to the agent.
 
+Handlers do not catch. An error thrown by the client reaches the SDK, which returns it to the host as a tool result with `isError: true` and the error message as text, so a failing tool never needs a response of its own. `browse` also receives the request's cancellation signal as `ctx.mcpReq.signal`; the client combines it with the request timeout, so a cancelled call ends the fetch.
+
 The whole round-trip is synchronous from the host's perspective — typically 50-200ms depending on the query and Postgres latency.
 
 ### Build and Publish
 
 - **Build:** `npm run build` runs `tsc` against `tsconfig.json`. Outputs `dist/index.js` (the binary) and `dist/server/*.{js,d.ts}`. No bundler, no minifier — the SDK and runtime dependencies are loaded from the user's `node_modules` at runtime. The `migrations/` directory is included in the published package via the `files` array so the migration runner can read them at runtime.
 - **Clean:** `npm run clean` deletes `dist/`. Useful before a build to avoid stale artifacts.
+- **Test:** `npm test` builds and runs the tests of `test/` with the runner built into Node, `node:test`. The folders of `test/` mirror those of `src/`, as in the MCP SDK, so the tests of `src/lib/` are in `test/lib/`. Each file is `<lib>.test.ts`, written in TypeScript and run as it is, and imports from `dist/lib`, so it tests what ships. The folder is outside what `tsc` compiles and what npm publishes.
 - **Publish:** A `v*` tag pushed to `main` triggers `.github/workflows/package.yml`, which runs `npm ci`, `npm run build`, and `npm publish` under the `id-token: write` permission. npm trusted publishing produces a provenance attestation linking the published artifact to the commit and workflow run. No personal access token is involved.
 - **Verify:** Users can run `npm audit signatures @axivo/mcp-ccp` to verify the integrity of an installed version.
 
@@ -299,9 +317,11 @@ The schema validates these top-level sections:
 - **`contextWindow`** — total context window in tokens (default `1_000_000`), used to compute the `context_pct` placeholder in the rendered status line
 - **`database`** — `host` (default `127.0.0.1`), `port` (default `54322` for Supabase local), `name` (default `postgres`), `user` (default `postgres`), `password` (default `postgres`), `schema` (default `public`)
 - **`framework`** — `drift` (default `permissive`, alternative `strict`). Controls generation detection behavior; see Drift Mode above.
-- **`geolocation`** — `service` URL (default `https://ipinfo.io/json`), optional `override` JSON string for offline use, `fallbackTimezone` (default `UTC`)
+- **`geolocation`** — `service` URL (default `https://ipinfo.io/json`), optional `override` object (`city`, `country`, `timezone`) for offline use, `fallbackTimezone` (default `UTC`)
 - **`mcp`** — `sizeChars` (default `500000`), per-tool result size cap advertised in the `_meta` block of tool definitions
 - **`status`** — `service` URL for the Anthropic status page summary endpoint (default `https://status.claude.com/api/v2/summary.json`)
+
+An unknown key inside a section is refused. `database.schema` is validated as a lowercase identifier because it goes into `search_path`.
 
 The active profile is selected via the `CCP_PROFILE` environment variable, lowercased at every read so siblings can pass `DEVELOPER` or `developer` interchangeably. Required for `load(profile)` and `load(session)` (and any call that builds the session envelope).
 
