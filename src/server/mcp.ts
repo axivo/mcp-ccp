@@ -9,6 +9,7 @@
 import { McpServer, type RegisteredTool, type ServerContext } from '@modelcontextprotocol/server';
 import { memorySkillFiles, type SkillCatalog, SkillsExtension } from '@modelcontextprotocol/server/ext/skills';
 import { z } from 'zod';
+import { Database } from '../lib/database.js';
 import { Skill } from '../lib/skill.js';
 import { Client } from './client.js';
 import { Config } from './config.js';
@@ -38,6 +39,11 @@ export class Mcp {
   private config: Config;
   private skills: SkillCatalog | undefined;
   private tool: McpTool;
+  private static readonly changes: Record<string, string> = {
+    log: 'Your entry was not saved',
+    set: 'Your change was not made',
+    update: 'The schema was not updated'
+  };
   private static readonly toolActions = {
     browse: { kind: 'memory', visibility: 'public' },
     load: { kind: 'memory', visibility: 'private' },
@@ -94,6 +100,32 @@ export class Mcp {
       }
       return definition;
     });
+  }
+
+  /**
+   * Wraps a tool handler, so a database error says what happened
+   *
+   * A database that cannot be reached, or that refused a statement, is named
+   * as such with its code, and a tool that writes says what did not happen.
+   * Any other error is left as it is.
+   *
+   * @private
+   * @param {string} name - Tool name
+   * @param {Function} handler - Handler of the tool
+   * @returns {Function} Handler with the same arguments
+   */
+  private guard<A extends unknown[], R>(name: string, handler: (...args: A) => R | Promise<R>): (...args: A) => Promise<R> {
+    return async (...args: A): Promise<R> => {
+      try {
+        return await handler(...args);
+      } catch (error) {
+        const problem = Database.getProblem(error, this.client.getAddress(), Mcp.changes[name]);
+        if (problem) {
+          throw new Error(problem, { cause: error });
+        }
+        throw error;
+      }
+    };
   }
 
   /**
@@ -201,13 +233,13 @@ export class Mcp {
    */
   private registerAll(server: McpServer): void {
     const tools: Record<string, RegisteredTool> = {};
-    tools.browse = server.registerTool('browse', this.tool.browse(), (args, ctx) => this.handleBrowse(args, ctx));
-    tools.load = server.registerTool('load', this.tool.load(), (args) => this.handleLoad(args));
-    tools.log = server.registerTool('log', this.tool.log(), (args) => this.handleLog(args));
-    tools.render = server.registerTool('render', this.tool.render(), (args) => this.handleRender(args));
-    tools.set = server.registerTool('set', this.tool.set(), (args) => this.handleSet(args));
-    tools.status = server.registerTool('status', this.tool.status(), () => this.handleStatus(tools));
-    tools.update = server.registerTool('update', this.tool.update(), (ctx) => this.handleUpdate(ctx));
+    tools.browse = server.registerTool('browse', this.tool.browse(), this.guard('browse', this.handleBrowse.bind(this)));
+    tools.load = server.registerTool('load', this.tool.load(), this.guard('load', this.handleLoad.bind(this)));
+    tools.log = server.registerTool('log', this.tool.log(), this.guard('log', this.handleLog.bind(this)));
+    tools.render = server.registerTool('render', this.tool.render(), this.guard('render', this.handleRender.bind(this)));
+    tools.set = server.registerTool('set', this.tool.set(), this.guard('set', this.handleSet.bind(this)));
+    tools.status = server.registerTool('status', this.tool.status(), this.guard('status', () => this.handleStatus(tools)));
+    tools.update = server.registerTool('update', this.tool.update(), this.guard('update', this.handleUpdate.bind(this)));
   }
 
   /**

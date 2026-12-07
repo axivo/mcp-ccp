@@ -28,13 +28,14 @@ The helpers of `src/lib/`, which need no database:
 
 | File               | What it checks                                                          |
 | ------------------ | ----------------------------------------------------------------------- |
+| `database.test.ts` | A database error says what happened and what to do, others are left     |
 | `drift.test.ts`    | Each drift detector fires on its case and stays silent on the others    |
 | `skill.test.ts`    | A skill row becomes a `SKILL.md` file with its front matter             |
 | `template.test.ts` | The `{{name}}` tokens of a text are filled, an unknown one is left      |
 | `time.test.ts`     | A UTC time is written with the offset of a timezone                     |
 | `usage.test.ts`    | The context usage and the plan usage limits are read from their files   |
 
-`skill.test.ts`, `time.test.ts` and `usage.test.ts` are the same files as in `mcp-slack`, as the source files they test are.
+`database.test.ts`, `skill.test.ts`, `time.test.ts` and `usage.test.ts` are the same files as in `mcp-slack`, as the source files they test are.
 
 `usage.test.ts` sets `HOME` to a new folder before it reads anything, so it never touches the files of the computer, and it starts no `claude` process.
 

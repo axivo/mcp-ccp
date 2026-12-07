@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path';
 import postgres from 'postgres';
 import TurndownService from 'turndown';
 import { fileURLToPath } from 'node:url';
+import { Database, type DatabaseAddress } from '../lib/database.js';
 import { type Detection, Drift, type PriorLog } from '../lib/drift.js';
 import { Template } from '../lib/template.js';
 import { Time } from '../lib/time.js';
@@ -367,7 +368,6 @@ export class Client {
   private static readonly browseBytes = 5242880;
   private static readonly connectTimeoutSeconds = 5;
   private static readonly lockKey = 0x43435020;
-  private static readonly unreachable = ['CONNECT_TIMEOUT', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECTION_ENDED', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'ETIMEDOUT'];
   private static readonly uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   /**
@@ -1761,6 +1761,16 @@ export class Client {
   }
 
   /**
+   * Gets where the database is
+   *
+   * @returns {DatabaseAddress} Host and port, with no password
+   */
+  getAddress(): DatabaseAddress {
+    const { host, port } = this.config.database;
+    return { host, port };
+  }
+
+  /**
    * Gets package name and version from `package.json`
    *
    * Reads the bundled `package.json` once per call and returns the unscoped
@@ -2209,7 +2219,7 @@ export class Client {
       }
     } catch (error) {
       const code = (error as { code?: string }).code;
-      if (code && Client.unreachable.includes(code)) {
+      if (code && Database.unreachable.includes(code)) {
         throw new Error(`The database at ${settings.host}:${settings.port} is not reachable (${code}), start it or check the settings file`, { cause: error });
       }
       throw error;

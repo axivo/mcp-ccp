@@ -44,10 +44,11 @@ The server's job is small and focused: accept a tool call from the host, query o
 │   ├── R_006_profile.sql                 profile rows with inheritance arrays (repeatable)
 │   └── R_007_template.sql                template rows (diary, conversation, profile, status) seeded via dollar-quoted bodies (repeatable)
 ├── test/
-│   └── lib/                              tests of `src/lib/`, run by `npm test` (drift, skill, template, time, usage)
+│   └── lib/                              tests of `src/lib/`, run by `npm test` (database, drift, skill, template, time, usage)
 └── src/
     ├── index.ts                          entry point — stdio transport, config resolution, EPIPE handling
     ├── lib/
+    │   ├── database.ts                   Database class — words a database error for who called a tool, the same file as in `mcp-slack`
     │   ├── drift.ts                      Drift class — drift detectors of a log call, the refusal envelope, the protocol glyph
     │   ├── skill.ts                      Skill class — builds skill files from `skill` observation rows
     │   ├── template.ts                   Template class — fills the `{{name}}` tokens of a stored text
