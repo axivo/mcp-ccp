@@ -1,8 +1,9 @@
 /**
  * Tests of the usage helpers
  *
- * Every test runs with `HOME` set to a new folder, so the files of the
- * computer are never read and nothing is written outside it.
+ * Every test runs with `HOME` and `TMPDIR` set to a new folder, so the files of
+ * the computer are never read, nothing is written outside it, and the lock a
+ * running server holds to refresh the usage is not seen.
  *
  * @module test/usage
  * @author AXIVO
@@ -18,6 +19,7 @@ import { Usage } from '../../dist/lib/usage.js';
 
 const home = mkdtempSync(join(tmpdir(), 'usage-test-'));
 const realHome = process.env.HOME;
+const realTmp = process.env.TMPDIR;
 const session = '0a1b2c3d-0000-4000-8000-000000000001';
 
 /**
@@ -42,10 +44,16 @@ function setCache(fetchedAtMs: number): void {
 
 before(() => {
   process.env.HOME = home;
+  process.env.TMPDIR = home;
 });
 
 after(() => {
   process.env.HOME = realHome;
+  if (realTmp === undefined) {
+    delete process.env.TMPDIR;
+  } else {
+    process.env.TMPDIR = realTmp;
+  }
   rmSync(home, { force: true, recursive: true });
 });
 
