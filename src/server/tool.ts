@@ -398,6 +398,7 @@ export class McpTool {
         }).describe('Agent-facing session state'),
         tools: z.array(z.object({
           name: z.string(),
+          title: z.string().optional(),
           description: z.string(),
           inputSchema: z.unknown().optional(),
           outputSchema: z.unknown().optional(),
