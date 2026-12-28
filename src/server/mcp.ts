@@ -76,7 +76,8 @@ export class Mcp {
    * Reads the handles returned by `registerTool`, so `status` always shows
    * what is registered. Schemas are converted through the Standard Schema
    * JSON interface, the same path the SDK uses for `tools/list`, and
-   * `_meta.usage` is lifted to a top-level `usage` field.
+   * `_meta.usage` is lifted to a top-level `usage` field. Output schemas are
+   * left out, they weigh more than the rest together.
    *
    * @private
    * @param {Record<string, RegisteredTool>} tools - Registered tools by name
@@ -88,9 +89,6 @@ export class Mcp {
       const definition: Record<string, unknown> = { name, title: tool.title, description: tool.description };
       if (tool.inputSchema) {
         definition.inputSchema = tool.inputSchema['~standard'].jsonSchema.input({ target: 'draft-2020-12' });
-      }
-      if (tool.outputSchema) {
-        definition.outputSchema = tool.outputSchema['~standard'].jsonSchema.output({ target: 'draft-2020-12' });
       }
       if (tool.annotations) {
         definition.annotations = tool.annotations;

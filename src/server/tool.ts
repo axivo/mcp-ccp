@@ -401,7 +401,6 @@ export class McpTool {
           title: z.string().optional(),
           description: z.string(),
           inputSchema: z.unknown().optional(),
-          outputSchema: z.unknown().optional(),
           annotations: z.unknown().optional(),
           usage: z.array(z.string()).optional()
         })).describe('All available tools with their schemas and usage guidance'),
